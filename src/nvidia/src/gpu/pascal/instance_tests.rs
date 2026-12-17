@@ -7,7 +7,9 @@ use super::instance::{
 };
 use super::instance_vectors as v;
 use super::replay::{assert_trace, Fake};
-use crate::mmu::pascal_v2::{encode_pde_single, encode_pte, Aperture, PdeSingleParams, PteParams};
+use crate::mmu::pascal_v2::{
+    encode_pde_single, encode_pte, Aperture, PdeSingleParams, PteAperture, PteParams,
+};
 use crate::mmu::ramin::{encode_pdb, BaseFeatures, RootDescriptor, Target};
 use std::vec;
 
@@ -57,6 +59,25 @@ fn instance_images_match_linux() {
     }
 }
 
+/// A byte count that overflows the leaf arithmetic is rejected, not a panic (the release
+/// profile keeps overflow checks on).
+#[test]
+fn instance_image_rejects_an_overflowing_size() {
+    let mut image = vec![0u8; 6 * PAGE as usize];
+    for bytes in [usize::MAX, usize::MAX - 0xffff] {
+        assert_eq!(
+            instance_image(0x10_0000, 0x20_0000, 0x1_0000, bytes, 0, &mut image),
+            Err(super::Error::Invalid)
+        );
+    }
+    assert!(image.iter().all(|&b| b == 0));
+    // The largest single-leaf size at this base still maps.
+    assert_eq!(
+        instance_image(0x10_0000, 0x20_0000, 0x1_0000, 0x1f_0000, 0, &mut image),
+        Ok(())
+    );
+}
+
 /// The hand-built entries are the v2 encoder outputs: VRAM PDEs, VRAM PTEs with the GP100
 /// PTE aperture 0, and a version-2, 64 KiB big-page PDB.
 #[test]
@@ -95,7 +116,7 @@ fn instance_image_entries_are_pascal_v2_encodings() {
     for page in 0..3u64 {
         let pte = encode_pte(PteParams {
             valid: true,
-            aperture: Aperture::VideoMemory,
+            aperture: PteAperture::VideoMemory,
             volatile: false,
             encrypted: false,
             privilege: false,
@@ -105,7 +126,7 @@ fn instance_image_entries_are_pascal_v2_encodings() {
             peer_id: 0,
             comptagline: 0,
             kind: 0,
-        }) & !(3 << 1);
+        });
         assert_eq!(
             word(&image, 5 * PAGE as usize + (16 + page as usize) * 8),
             pte
