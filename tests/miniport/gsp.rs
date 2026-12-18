@@ -1,0 +1,1987 @@
+//! Exercise the same volatile accessors, queue and dispatcher as the KMD
+//! with BAR and coherent allocations backed only by the host test heap.
+use super::*;
+
+struct Fixture {
+    session: *mut GspRuntimeSession,
+    bar: MappedBar0,
+}
+impl Fixture {
+    fn new() -> Self {
+        Self::with_bar(0x112000)
+    }
+    fn with_bar(size: u32) -> Self {
+        let session = unsafe { GspRuntimeSession::alloc_uninit() };
+        assert!(!session.is_null());
+        let bar = unsafe {
+            MappedBar0::map(PciResourceBar {
+                bar_index: 0,
+                flags: 0,
+                physical_address: 0x1000,
+                size: size.into(),
+            })
+        }
+        .unwrap();
+        let fixture = Self { session, bar };
+        let s = unsafe { &mut *fixture.session };
+        s.shm_dma = unsafe {
+            DmaAllocation::alloc_coherent(s.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
+        };
+        assert!(s.shm_dma.is_some());
+        fixture
+    }
+    fn page(&mut self, slot: u32) -> &mut [u8] {
+        let s = unsafe { &mut *self.session };
+        let off = s.queues.msgq_entry(slot) as usize;
+        let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+        &mut mem[off..off + MSG_PAGE_BYTES]
+    }
+    fn inject(&mut self, slot: u32, seq: u32) {
+        let rpc = RpcHeader::request(func::GSP_RM_CONTROL, 1, seq, 0);
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &[0xcd],
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    fn receive(&mut self) -> Result<Option<Msg620>, NvStatus> {
+        unsafe { &mut *self.session }.recv_msg_620(&mut self.bar, 0)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        unsafe {
+            self.bar.unmap();
+            GspRuntimeSession::destroy(self.session);
+        }
+    }
+}
+
+#[test]
+fn stale_then_fresh_releases_both_dma_slots_in_one_call() {
+    let mut f = Fixture::new();
+    f.inject(0, 1);
+    f.inject(1, 2);
+    f.page(0)[..4].copy_from_slice(&MCTP_MAGIC_SEEN.to_le_bytes());
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    assert!(matches!(f.receive(),Ok(Some(Msg620::Rpc(h,1)))if h.sequence==2));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 2);
+    assert_eq!(&f.page(1)[..4], &MCTP_MAGIC_SEEN.to_le_bytes());
+}
+
+#[test]
+fn bad_rpc_body_does_not_steal_the_next_completion() {
+    let mut f = Fixture::new();
+    f.inject(0, 7);
+    f.inject(1, 8);
+    f.page(0)[MSG_ELEM_HDR_620_NO_ENC + 4] ^= 1;
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    assert!(matches!(f.receive(), Err(NvStatus::INVALID_DATA)));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
+    assert_eq!(&f.page(0)[..4], &MCTP_MAGIC_SEEN.to_le_bytes());
+    assert!(matches!(f.receive(),Ok(Some(Msg620::Rpc(h,1)))if h.sequence==8));
+}
+
+#[test]
+fn malformed_transport_releases_one_unmarked_page() {
+    let mut f = Fixture::new();
+    f.inject(0, 0);
+    f.page(0)[4..8].fill(0);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    assert!(matches!(f.receive(), Err(NvStatus(0x3a))));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
+    assert_eq!(
+        &f.page(0)[..4],
+        &nv_win_core::gpu::gsp_rpc::MCTP_MAGIC.to_le_bytes()
+    );
+}
+
+#[test]
+fn two_turns_publish_all_63_slots_and_do_not_overwrite_an_unread_page() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    let cap = s.queues.command_count;
+    assert_eq!(cap, 63);
+    for seq in 0..cap {
+        assert_eq!(
+            s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[seq as u8]),
+            Ok(seq)
+        );
+    }
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), cap);
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, 0xffffeeee);
+    assert_eq!(
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[0xff]),
+        Err(NvStatus(3))
+    );
+    assert_eq!(s.rpc_seq, cap + 1);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), cap);
+    let first = s.queues.cmdq_entry(0) as usize;
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    assert_eq!(mem[first + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES], 0);
+    f.bar.write32(NV_PGSP_CMDQ_TAIL_0, cap);
+    for seq in cap + 1..=2 * cap {
+        assert_eq!(
+            s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[seq as u8]),
+            Ok(seq)
+        );
+    }
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 2 * cap);
+}
+
+// Synthetic plaintext GSP messages, with no PCI or firmware access.
+// Exercise the same queue, caller buffer and result as the miniport.
+const METHOD: u32 = 0x906f_0102;
+fn control_exchange(
+    cmd: u32,
+    rm: u32,
+    flags: u32,
+    returned: u32,
+    transport: u32,
+) -> (Result<NvStatus, NvStatus>, [u8; 16], [u32; 10]) {
+    const H: usize = 0x28;
+    let mut f = Fixture::new();
+    let mut body = [0u8; H + 16];
+    for (i, v) in [11, 22, cmd, rm, returned, flags, 0x800, 0]
+        .iter()
+        .enumerate()
+    {
+        body[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    body[H..].fill(0xcc);
+    let first = body.len();
+    let mut r = RpcHeader::request(func::GSP_RM_CONTROL, first as u32, 0, 0);
+    r.rpc_result = transport;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &r, &body[..first], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    let mut arg = [0x5a; 16];
+    let status = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, cmd, &mut arg);
+    let start = s.queues.cmdq_entry(0) as usize + MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+    let mem = unsafe { s.shm_dma.as_mut().unwrap().as_bytes_mut() };
+    let header = core::array::from_fn(|i| {
+        u32::from_le_bytes(mem[start + i * 4..start + i * 4 + 4].try_into().unwrap())
+    });
+    (status, arg, header)
+}
+
+#[test]
+fn failed_inline_control_preserves_the_input_without_return_data() {
+    let (result, data, _) = control_exchange(METHOD, 0x56, 2, 16, 0);
+    assert_eq!((result, data), (Ok(NvStatus(0x56)), [0x5a; 16]));
+}
+
+#[test]
+fn failed_segmented_control_checks_the_same_return_bit() {
+    for flags in [0, 1, 2, 3] {
+        long_control(false, 0, 0, 0x57, flags);
+    }
+}
+
+#[test]
+fn error_copyback_method_has_an_explicit_request_bit() {
+    for (cmd, expected) in [(METHOD, 0), (0x0073_0108, 1), (0xa084_0105, 1)] {
+        let (result, data, header) = control_exchange(cmd, 0x56, 1, 16, 0);
+        assert_eq!((result, data), (Ok(NvStatus(0x56)), [0xcc; 16]));
+        assert_eq!(header, [11, 22, cmd, 0, 16, expected, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn flat_copyback_uses_the_complete_request_extent() {
+    let (result, data, _) = control_exchange(METHOD, 0, 0, 4, 0);
+    assert_eq!((result, data), (Ok(NvStatus::OK), [0xcc; 16]));
+}
+
+#[test]
+fn generic_control_uses_transport_status_before_method_copyback() {
+    for (raw, want) in [
+        (0x56, 0x56),
+        (0xff10_0009, 0xff10_0009),
+        (0xff00_0000, 0xffff),
+        (u32::MAX, 0xffff),
+    ] {
+        let (result, data, _) = control_exchange(METHOD, 0, 1, 16, raw);
+        assert_eq!((result, data), (Ok(NvStatus(want)), [0x5a; 16]));
+    }
+}
+
+#[test]
+fn failed_rpc_send_consumes_the_sequence_and_keeps_the_ring_cursor() {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    for n in 0..s.queues.command_count {
+        assert_eq!(
+            s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
+            Ok(n)
+        );
+    }
+    let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    s.rpc_seq = u32::MAX;
+    assert_eq!(
+        s.push_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, &[1]),
+        Err(NvStatus(3))
+    );
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+    assert_eq!(s.rpc_seq, 0);
+}
+
+fn expect_fragments(len: usize) {
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.rpc_seq = u32::MAX;
+    for (i, b) in s.wire_buf[..len].iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let result = s.push_wire_rpc(Some(&mut f.bar), func::GSP_RM_CONTROL, len);
+    assert_eq!(result, Ok(u32::MAX));
+    let mut page = 0;
+    let mut pos = 0;
+    let mut seq = u32::MAX;
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    const BODY: usize = 0x10000 - 0x18 - 0x20;
+    while pos < len {
+        let take = (len - pos).min(BODY);
+        let start = s.queues.cmdq_entry(page) as usize + 0x18;
+        let h = RpcHeader::decode(&mem[start..start + 0x20]).unwrap();
+        let (op, status) = if pos == 0 {
+            (func::GSP_RM_CONTROL, u32::MAX)
+        } else {
+            (0x47, 0)
+        };
+        assert_eq!(
+            (h.function, h.length, h.sequence),
+            (op, take as u32 + 0x20, seq)
+        );
+        assert_eq!(
+            (h.rpc_result, h.rpc_result_private, h.cpu_rm_gfid),
+            (status, status, 0)
+        );
+        assert!(mem[start + 0x20..start + 0x20 + take] == s.wire_buf[pos..pos + take]);
+        seq = seq.wrapping_add(1);
+        page += ((take + 0x38) as u32).div_ceil(4096);
+        pos += take;
+    }
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), page);
+    assert_eq!(s.rpc_seq, seq);
+}
+
+#[test]
+fn command_capacity_includes_exact_transport_and_rpc_headers() {
+    for len in [1, 61440, 61441, 65479, 65480, 65481, 130960, 130961, 131072] {
+        expect_fragments(len);
+    }
+}
+
+#[test]
+fn continuation_headers_have_fresh_status_and_no_primary_gfid() {
+    use nv_win_core::gpu::gsp_rpc::ContinuationSplitter;
+    let mut chunks = ContinuationSplitter::new(0x4c, &[1; 45], u32::MAX, 33, 64).unwrap();
+    let (a, _) = chunks.next_chunk().unwrap();
+    let (b, _) = chunks.next_chunk().unwrap();
+    assert_eq!(
+        (a.cpu_rm_gfid, a.rpc_result, a.sequence),
+        (33, u32::MAX, u32::MAX)
+    );
+    assert_eq!(
+        (
+            b.function,
+            b.sequence,
+            b.cpu_rm_gfid,
+            b.rpc_result,
+            b.rpc_result_private
+        ),
+        (0x47, 0, 0, 0, 0)
+    );
+    assert!(chunks.next_chunk().is_none());
+}
+
+// A full-size response spans sixteen data pages. The terminal
+// continuation is the only source for the final transport result.
+fn long_control(early: bool, first_result: u32, last_result: u32, method_result: u32, flags: u32) {
+    let mut f = Fixture::new();
+    const N: usize = 65_456;
+    const PREFIX: usize = 65_480;
+    let mut reply = std::vec![0xcc;0x28+N];
+    for (i, value) in [11, 22, METHOD, method_result, N as u32, flags, 0, 0, 0, 0]
+        .into_iter()
+        .enumerate()
+    {
+        reply[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let seq = u32::MAX;
+    let mut h = RpcHeader::request(0x4c, PREFIX as u32, seq, 0);
+    h.rpc_result = first_result;
+    let mut pages = std::vec![0u8;65536];
+    let (_, count) = pack_message_620(
+        &mut pages,
+        NVDM_TYPE_RM_RPC,
+        &h,
+        &reply[..PREFIX],
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(count, 16);
+    for slot in 0..count {
+        let o = slot as usize * 4096;
+        f.page(slot).copy_from_slice(&pages[o..o + 4096]);
+    }
+    let mut slot = count;
+    if early {
+        let mut stale = RpcHeader::request(0x47, 16, 1, 0);
+        stale.rpc_result = 0;
+        pack_message_620(
+            f.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &stale,
+            &[0x4d; 16],
+            false,
+            None,
+        )
+        .unwrap();
+        slot += 1;
+    }
+    let mut part = RpcHeader::request(0x47, 16, 0, 0);
+    part.rpc_result = last_result;
+    pack_message_620(
+        f.page(slot),
+        NVDM_TYPE_RM_RPC,
+        &part,
+        &reply[PREFIX..],
+        false,
+        None,
+    )
+    .unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, slot + 1);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    s.rpc_seq = seq;
+    let mut params = std::vec![0x84;N];
+    let st = s.forward_rm_control_obj_live(&mut f.bar, 11, 22, METHOD, &mut params);
+    let want = match last_result {
+        0 => method_result,
+        0xff00_0000..=u32::MAX => 0xffff,
+        other => other,
+    };
+    assert_eq!(st, Ok(NvStatus(want)));
+    let result_byte = if last_result == 0 && (method_result == 0 || flags & 1 != 0) {
+        0xcc
+    } else {
+        0x84
+    };
+    assert!(params.iter().all(|x| *x == result_byte));
+    assert_eq!(s.rpc_seq, 1);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), slot + 1);
+}
+
+#[test]
+fn expected_wrapped_continuation_cannot_be_replaced_by_a_future_sequence() {
+    long_control(true, 0, 0, 0, 0);
+}
+
+#[test]
+fn segmented_transport_returns_final_result_before_control_copyback() {
+    for (first, last) in [(0, 0x51), (0, 0xff10_0009), (0xffff, 0), (0x56, 0x65)] {
+        long_control(false, first, last, 0, 0);
+    }
+}
+
+impl Fixture {
+    fn inject_init(&mut self, slot: u32, sequence: u64, status: u32, data: &[u8]) {
+        let hdr = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, data.len() as u32, sequence, status);
+        pack_gmcapi_620(self.page(slot), &hdr, data).unwrap();
+    }
+
+    fn wait_init(&mut self, count: u32, expected: u32) -> Result<(), NvStatus> {
+        self.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+        let s = unsafe { &mut *self.session };
+        s.phase = BootPhase::RegistrySent;
+        s.wait_for_init(&mut self.bar, expected, 5000)
+    }
+}
+
+#[test]
+fn init_reply_must_match_both_command_and_the_entire_sequence() {
+    let mut f = Fixture::new();
+    f.inject_init(0, 0x1_0000_0002, 0, &0x0100_0000_0000_0ff0u64.to_le_bytes());
+    f.inject_init(1, 1, 0x42, &[]);
+    f.inject_init(2, 2, 0, &0x0abc_0010_0000_0ff0u64.to_le_bytes());
+    assert_eq!(f.wait_init(3, 2), Ok(()));
+    let s = unsafe { &*f.session };
+    assert_eq!(s.static_info.internal_client, 0x0abc0010);
+    assert!(s.ready);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 3);
+}
+
+#[test]
+fn init_event_does_not_replace_the_command_reply() {
+    let mut f = Fixture::new();
+    let mut rpc = RpcHeader::request(event::GSP_INIT_DONE, 0, 5, 0);
+    rpc.rpc_result = 0;
+    pack_message_620(f.page(0), NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
+    f.inject_init(1, 7, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 7), Err(NvStatus(0x42)));
+    assert!(!unsafe { (*f.session).ready });
+}
+
+#[test]
+fn init_reply_decoder_errors_do_not_publish_readiness() {
+    for (record, status) in [
+        (0x0000_0000_6000_0001u64, 0x24),
+        (0x0000_0001_2000_0001, 0x5b),
+        (0x0000_0001_0001_0ff0, 0x1f),
+    ] {
+        let mut f = Fixture::new();
+        f.inject_init(0, 7, 0, &record.to_le_bytes());
+        assert_eq!(f.wait_init(1, 7), Err(NvStatus(status)));
+        assert!(!unsafe { (*f.session).ready });
+    }
+}
+
+#[test]
+fn init_correlates_despite_missing_diagnostic_response_bit() {
+    let mut f = Fixture::new();
+    let mut hdr = GmcApiHeader::request(gmcapi_cmd::GSP_INIT, 0, 7, 0x1d);
+    hdr.command |= 0x8000_0000;
+    pack_gmcapi_620(f.page(0), &hdr, &[]).unwrap();
+    f.inject_init(1, 7, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 7), Err(NvStatus(0x1d)));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
+}
+
+#[test]
+fn init_enforces_request_capacity_before_command_status() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 0xc001, 7, 0x42);
+    pack_gmcapi_620(f.page(0), &hdr, &[]).unwrap();
+    assert_eq!(f.wait_init(1, 7), Err(NvStatus(0x9e)));
+    assert!(!unsafe { (*f.session).ready });
+}
+
+#[test]
+fn init_never_decodes_a_truncated_reply_as_success() {
+    let mut f = Fixture::new();
+    let hdr = GmcApiHeader::response(gmcapi_cmd::GSP_INIT, 8, 7, 0);
+    pack_gmcapi_620(f.page(0), &hdr, &[]).unwrap();
+    assert!(f.wait_init(1, 7).is_err());
+    assert!(!unsafe { (*f.session).ready });
+}
+
+impl Fixture {
+    fn inject_legacy_event(&mut self, slot: u32, function: u32, result: u32) {
+        // A valid older protocol stream targeting a word in the fake BAR.
+        let words = [4u32, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x200, 0x1234_5678];
+        let payload = words
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<std::vec::Vec<_>>();
+        let mut rpc = RpcHeader::request(function, payload.len() as u32, 37, 0);
+        rpc.rpc_result = result;
+        pack_message_620(
+            self.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &payload,
+            false,
+            None,
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn init_unmatched_legacy_event_failure_is_diagnostic() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::GSP_INIT_DONE, 0x1d);
+    f.inject_init(1, 9, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 9), Err(NvStatus(0x42)));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 2);
+}
+
+#[test]
+fn init_r620_does_not_run_the_older_cpu_sequencer() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::GSP_RUN_CPU_SEQUENCER, 0);
+    f.inject_init(1, 9, 0x42, &[]);
+    assert_eq!(f.wait_init(2, 9), Err(NvStatus(0x42)));
+    assert_eq!(f.bar.read32(0x200), 0);
+}
+
+#[test]
+fn init_r620_rpc_waits_also_leave_legacy_cpu_events_inert() {
+    let mut f = Fixture::new();
+    f.inject_legacy_event(0, event::GSP_RUN_CPU_SEQUENCER, 0);
+    let mut rpc = RpcHeader::request(func::GSP_RM_CONTROL, 0, 0, 0);
+    rpc.rpc_result = 0;
+    pack_message_620(f.page(1), NVDM_TYPE_RM_RPC, &rpc, &[], false, None).unwrap();
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 2);
+    let s = unsafe { &mut *f.session };
+    s.ready = true;
+    assert_eq!(
+        s.send_live_rpc(&mut f.bar, func::GSP_RM_CONTROL, &mut [], 5000),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(f.bar.read32(0x200), 0);
+}
+
+#[test]
+fn r620_init_error_keeps_ordered_external_effects_and_pinned_dma() {
+    let mut f = Fixture::new();
+    let stream = [
+        0x300b_0000_0000_0210_u64,
+        0x1807_0000_0000_0210,
+        0x0000_0001_2000_1050,
+        0x0000_0001_0000_0042,
+        0x0000_0abc_0000_0ff0,
+        0x0000_0000_6000_0001,
+        0x2e0d_0000_0000_0210,
+    ]
+    .into_iter()
+    .flat_map(u64::to_le_bytes)
+    .collect::<std::vec::Vec<_>>();
+    f.inject_init(0, 4, 0, &stream);
+    let s = unsafe { &mut *f.session };
+    s.ucodes_radix3_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert!(s.ucodes_radix3_dma.is_some());
+    assert_eq!(f.wait_init(1, 4), Err(NvStatus(0x24)));
+    let s = unsafe { &*f.session };
+    assert!(!s.ready);
+    assert!(s.ucodes_radix3_dma.is_some());
+    assert_eq!(s.sizing_unit, 0x0000_0001_0000_0042);
+    assert_eq!(s.interfaces.version(), 0x1807_0000);
+    assert_eq!(s.interfaces.secondary(0xa0), Some(0x1807));
+    assert_eq!(s.config.info().internal_client, 0xabc);
+    assert_eq!(s.static_info.internal_client, 0);
+}
+
+#[test]
+fn r620_init_success_replaces_stale_config_and_retires_dma() {
+    let mut f = Fixture::new();
+    f.inject_init(
+        0,
+        u32::MAX as u64,
+        0,
+        &0x0123_4567_0000_0ff2u64.to_le_bytes(),
+    );
+    let s = unsafe { &mut *f.session };
+    s.config
+        .decode(&0x0100_0000_0000_0ff0u64.to_le_bytes(), |_| {})
+        .unwrap();
+    s.static_info = s.config.info();
+    s.ucodes_radix3_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert!(s.ucodes_radix3_dma.is_some());
+    s.wait_for_init(&mut f.bar, u32::MAX, 0)
+        .expect_err("queue is empty");
+    assert!(!s.ready);
+    assert!(s.ucodes_radix3_dma.is_some());
+    assert_eq!(f.wait_init(1, u32::MAX), Ok(()));
+    let s = unsafe { &*f.session };
+    assert_eq!(s.internal_subdevice, 0x0123_4567);
+    assert_eq!(s.static_info.internal_client, 0);
+    assert!(s.ucodes_radix3_dma.is_none());
+    assert!(s.ready);
+    assert_eq!(s.phase, BootPhase::Ready);
+}
+
+#[test]
+fn r620_init_completion_precedes_sampled_timeout() {
+    let mut f = Fixture::new();
+    f.inject_init(0, 5, 0x42, &[]);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+    let s = unsafe { &mut *f.session };
+    assert_eq!(s.wait_for_init(&mut f.bar, 5, 0), Err(NvStatus(0x42)));
+}
+
+#[test]
+fn firmware_can_fill_all_127_rx_slots_then_wrap_without_touching_tx() {
+    let mut f = Fixture::new();
+    let layout = unsafe { &*f.session }.queues;
+    assert_eq!((layout.command_count, layout.message_count), (63, 127));
+    let last_tx = layout.cmdq_entry(62) as usize;
+    (unsafe { (*f.session).shm_dma.as_mut().unwrap().as_bytes_mut() })
+        [last_tx..last_tx + MSG_PAGE_BYTES]
+        .fill(0x5d);
+    for slot in 0..127 {
+        f.inject(slot, slot + 1);
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 127);
+    for seq in 1..=127 {
+        assert!(matches!(f.receive(),Ok(Some(Msg620::Rpc(h,1))) if h.sequence==seq));
+        assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), seq);
+    }
+    f.inject(0, 128);
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 128);
+    assert!(matches!(f.receive(),Ok(Some(Msg620::Rpc(h,1))) if h.sequence==128));
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 128);
+    let bytes = unsafe { (*f.session).shm_dma.as_mut().unwrap().as_bytes_mut() };
+    assert!(bytes[last_tx..last_tx + MSG_PAGE_BYTES]
+        .iter()
+        .all(|&x| x == 0x5d));
+}
+
+#[test]
+fn uuid_requires_a_complete_ready_reply_and_nonzero_bytes() {
+    for (marker, malformed) in [(0u8, false), (0x6a, true), (0xc7, false)] {
+        let mut f = Fixture::new();
+        let mut bytes = [marker; 32];
+        bytes[..8].copy_from_slice(&0x0000_0010_3000_2002u64.to_le_bytes());
+        bytes[24..].copy_from_slice(&0x0000_0000_6000_0001u64.to_le_bytes());
+        f.inject_init(0, 7, 0, &bytes[..if malformed { 32 } else { 24 }]);
+        assert_eq!(
+            f.wait_init(1, 7),
+            if malformed {
+                Err(NvStatus(0x24))
+            } else {
+                Ok(())
+            }
+        );
+        let s = unsafe { &mut *f.session };
+        assert_eq!(s.config.uuid(), (marker != 0).then_some([marker; 16]));
+        assert_eq!(
+            s.ordinary_uuid(),
+            (!malformed && marker != 0).then_some([marker; 16])
+        );
+        s.ready = false;
+        assert_eq!(s.ordinary_uuid(), None);
+    }
+}
+
+// Synthetic replies exercise the real command queue and channel constructor.
+// No successful schedule or completion is injected. At each allocation boundary
+// the final request is rejected and only its accepted ancestors may be freed.
+// Host-only allocation provider. The resource is admitted here, then
+// resolved through the same local route and cursor as the miniport.
+#[derive(Default)]
+struct ServiceChildren {
+    parent: u32,
+    calls: std::vec::Vec<u32>,
+    fail: usize,
+    child: Option<nv_win_core::rmapi::channel::Object>,
+    copy: Option<nv_win_core::rmapi::channel::Object>,
+}
+impl crate::hw_exec::primary::Children for ServiceChildren {
+    fn create(&mut self, client: u32, parent: u32, class: u32) -> Result<u32, NvStatus> {
+        assert_eq!((client, parent, class), (123, self.parent, 0x5080));
+        self.calls.push(class);
+        if self.fail == 1 {
+            return Err(NvStatus(0x56));
+        }
+        Ok(parent + 2)
+    }
+    fn query(&mut self, client: u32, parent: u32, cmd: u32, p: &mut [u8; 16]) -> NvStatus {
+        assert_eq!((client, parent, cmd), (123, self.parent, 0x906f0101));
+        let h = u32::from_le_bytes(p[..4].try_into().unwrap());
+        assert_eq!(p[4..], [0; 12]);
+        self.calls.push(h);
+        if self.fail == self.calls.len() {
+            return NvStatus(0x56);
+        }
+        nv_win_core::rmapi::channel::query(client, p, |n| {
+            if n == parent + 1 {
+                self.copy
+            } else if n == parent + 2 {
+                self.child
+            } else {
+                None
+            }
+        })
+    }
+    fn release(&mut self, client: u32, parent: u32, h: u32) -> NvStatus {
+        assert_eq!((client, parent, h), (123, self.parent, self.parent + 2));
+        self.calls.push(0xffff);
+        if self.fail == 4 {
+            NvStatus(0x56)
+        } else {
+            NvStatus::OK
+        }
+    }
+}
+
+fn install_surface(
+    hw: &mut crate::hw_exec::HwExecManager,
+    s: &GspRuntimeSession,
+    owner: &mut ServiceChildren,
+    table: &mut DmaAllocation,
+    mdl: bool,
+    page_kind: nv_win_core::wddm_state::PagingQueueKind,
+) {
+    use crate::hw_exec::primary::Surface;
+    use nv_win_core::{
+        rmapi::channel::{Cursor, Route},
+        scheduler::{
+            copy::{Channel, Engine},
+            semaphore::{Layout, Topology},
+        },
+    };
+    let engines = s.r620_engines.as_ref().unwrap();
+    let route = Route::group(13).unwrap();
+    let mut cursor = Cursor::NEW;
+    owner.copy = Some(
+        cursor
+            .assign(route.registration(0xcab5, engines).unwrap(), |_| false)
+            .unwrap(),
+    );
+    owner.child = Some(
+        cursor
+            .assign(route.registration(0x5080, engines).unwrap(), |_| false)
+            .unwrap(),
+    );
+    let engine = Engine {
+        role: 0x1d,
+        class: 0xcab5,
+        flags: 0x1020e,
+        bits: (1 << 25) | (1 << 43) | (1 << 45),
+        preferred: true,
+        cap66: true,
+    };
+    let channel = Channel {
+        node: 16,
+        member: 0,
+        flags: 0xed,
+        registered_base: 0x30000000,
+        mapped_bytes: 65536,
+        reserved_target: 0x15000000,
+        reserved_count: 96,
+        tracking_base: None,
+    };
+    let mut layout = Layout::default();
+    layout
+        .initialize(
+            Topology {
+                nodes: 21,
+                engines: 1,
+                members: 1,
+            },
+            16384,
+            engine.bits,
+            None,
+        )
+        .unwrap();
+    let view = Surface {
+        children: core::ptr::NonNull::from(owner),
+        engine,
+        channel,
+        layout,
+        cpu: core::ptr::NonNull::new(table.as_mut_ptr()).unwrap(),
+        bytes: table.size(),
+        pad_bytes: 8192,
+    };
+    use crate::dma::physical::tests as backing;
+    hw.physical = if mdl {
+        backing::legacy::provider()
+    } else {
+        backing::provider()
+    };
+    unsafe { hw.install_paging_surface(0, 123, view, page_kind) }.unwrap();
+    check_provider(mdl, false);
+}
+
+fn check_provider(mdl: bool, closed: bool) {
+    use crate::dma::physical::tests as backing;
+    if mdl {
+        backing::legacy::expect(if closed { "PMUF" } else { "PM" });
+    } else {
+        backing::expect(if closed { "CMOAFLUD" } else { "CMOA" });
+    }
+}
+
+fn queue_pages(hw: &crate::hw_exec::HwExecManager) -> usize {
+    hw.vaspaces[0]
+        .kmd_gr_pts
+        .iter()
+        .flatten()
+        .map(|pt| {
+            unsafe { pt.as_bytes() }
+                .chunks_exact(8)
+                .filter(|x| x[0] & 1 != 0)
+                .count()
+        })
+        .sum()
+}
+
+// Synthetic pages, same count and three physical runs as the 621.01
+// registered queue. Compare all bits, including neighbors in the same
+// leaf. Filtering for valid entries loses their actual positions.
+fn check_queue_words(hw: &crate::hw_exec::HwExecManager, flags: u64) {
+    // First primary GP slot at FF_F800_0000h, separate from GR storage.
+    let leaf = hw.vaspaces[0].kmd_gr_pts[192].as_ref().unwrap();
+    let bytes = unsafe { leaf.as_bytes() };
+    assert_eq!(bytes.len(), 4096);
+    for (i, word) in bytes.chunks_exact(8).enumerate() {
+        let run = match i {
+            0..=6 => 0,
+            7..=24 => 0x20000,
+            _ => 1u64 << 36,
+        };
+        let expected = if i < 43 {
+            ((0x1000 + i as u64 + run) << 12) | flags
+        } else {
+            0
+        };
+        assert_eq!(
+            u64::from_le_bytes(word.try_into().unwrap()),
+            expected,
+            "primary leaf word {i}"
+        );
+    }
+    assert_eq!(queue_pages(hw), 43);
+}
+
+fn check_queue_frames(hw: &crate::hw_exec::HwExecManager) {
+    check_queue_words(hw, 0x08f);
+}
+
+fn check_copy_channel(node: u32, engine: Option<u32>, failed: usize, ids: &[u32]) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{
+        unpack_message_620, FreePayload, RmAllocHeader, FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES,
+    };
+    use nv_win_core::rmapi::engines::EngineInventory;
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let first = hw.next_rm_handle;
+    let classes = [(0xa06c, 0x0c, 0x20), (0xca6f, 0x88, 0x178), (0xcab5, 4, 8)];
+    let owner = |index: usize| {
+        if index == 0 {
+            234
+        } else {
+            first + index as u32 - 1
+        }
+    };
+    let free = |index: usize| {
+        let mut body = [0; FREE_PAYLOAD_BYTES];
+        FreePayload {
+            client: 123,
+            parent: owner(index),
+            object: first + index as u32,
+            status: 0,
+        }
+        .encode(&mut body)
+        .unwrap();
+        body
+    };
+    let count = if engine.is_some() { 2 * failed + 1 } else { 0 };
+    for i in 0..count {
+        let mut body = [0; RM_ALLOC_HEADER_BYTES];
+        let (function, bytes) = if i <= failed {
+            let header = RmAllocHeader {
+                client: 123,
+                parent: owner(i),
+                object: first + i as u32,
+                class: classes[i].0,
+                status: if i == failed { 0x56 } else { 0 },
+                params_size: 0,
+            };
+            (func::GSP_RM_ALLOC, header.encode(&[], &mut body).unwrap())
+        } else {
+            body[..FREE_PAYLOAD_BYTES].copy_from_slice(&free(count - i - 1));
+            (func::FREE, FREE_PAYLOAD_BYTES)
+        };
+        let mut rpc = RpcHeader::request(function, bytes as u32, i as u32, 0);
+        rpc.rpc_result = 0;
+        pack_message_620(
+            f.page(i as u32),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &body[..bytes],
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count as u32);
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    if !ids.is_empty() {
+        let mut inventory = EngineInventory::from_compact_mask([
+            ids.iter().fold(0, |mask, &id| mask | 1u64 << id),
+            0,
+        ])
+        .unwrap();
+        inventory.discover_associations(|cmd, p| {
+            assert_eq!(cmd, 0x2080_0147);
+            if p[8] == 0 {
+                p[12] = 1;
+                p[16] = 9;
+            }
+            Ok(NvStatus::OK)
+        });
+        assert_eq!(inventory.gr_partners().unwrap().primary, 9);
+        s.r620_engines = Some(inventory);
+    }
+    hw.vaspaces[0].in_use = true;
+    hw.vaspaces[0].record_directory(123, 234, 345);
+    hw.vaspaces[0].kmd_pd0_dma =
+        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert!(hw.vaspaces[0].kmd_pd0_dma.is_some());
+    let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let mut children = ServiceChildren {
+        parent: first + 1,
+        ..Default::default()
+    };
+    let registered = engine.is_some() && node == nv_win_core::wddm_state::PAGING_NODE;
+    if registered {
+        let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(false, false);
+        install_surface(hw, s, &mut children, &mut table, false, kind);
+        if failed == 0 {
+            // Primary slot zero occupies the first 43 entries at
+            // FF_F800_0000h. A collision at the very last page must
+            // preserve every preceding page and consume no RM handle.
+            let mut pt =
+                unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+            let last = unsafe { pt.as_mut_ptr().cast::<u64>().add(42) };
+            unsafe { last.write_volatile(0x12345001) };
+            hw.vaspaces[0].kmd_gr_pts[192] = Some(pt);
+            assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+            assert_eq!(hw.next_rm_handle, first);
+            assert_eq!(queue_pages(hw), 1);
+            assert_eq!(unsafe { last.read_volatile() }, 0x12345001);
+            check_provider(false, false);
+            hw.vaspaces[0].kmd_gr_pts[192].take();
+        }
+    }
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) };
+    if registered {
+        // This fixture explicitly requests fresh kind selection.
+        check_queue_words(hw, 0x68f);
+        if failed == 2 {
+            assert_eq!(children.calls, [0x5080, first + 3, 0xffff]);
+        } else {
+            assert!(children.calls.is_empty());
+        }
+        let before = hw.next_rm_handle;
+        // The failed queue still owns those translations. No slot reuse.
+        assert!(unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, node, 0, 0) }.is_none());
+        assert_eq!(before, hw.next_rm_handle);
+    }
+    assert_eq!(result, None);
+    assert!(hw.channels.iter().all(|ch| !ch.in_use));
+    if engine.is_none() {
+        assert!(hw.vaspaces[0].kmd_gr_pts.iter().all(Option::is_none));
+        assert_eq!(hw.next_rm_handle, first);
+    }
+    // No live session to release the synthetic directory. Verify
+    // retention, then drop the fixture's own mock tree explicitly.
+    assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    if registered {
+        crate::dma::physical::tests::expect("CMOAFLUD");
+    }
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), count as u32);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count as u32);
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for i in 0..count {
+        let start = s.queues.cmdq_entry(i as u32) as usize;
+        let (kind, rpc, bytes) =
+            unpack_message_620(&mem[start..start + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((kind, rpc.sequence), (NVDM_TYPE_RM_RPC, i as u32));
+        if i <= failed {
+            assert_eq!(rpc.function, func::GSP_RM_ALLOC);
+            let (h, p) = RmAllocHeader::decode(bytes).unwrap();
+            let (class, field, size) = classes[i];
+            if registered && class == 0xca6f {
+                assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 16384);
+            }
+            assert_eq!(
+                h,
+                RmAllocHeader {
+                    client: 123,
+                    parent: owner(i),
+                    object: first + i as u32,
+                    class,
+                    status: 0,
+                    params_size: size
+                }
+            );
+            assert_eq!(
+                u32::from_le_bytes(p[field..field + 4].try_into().unwrap()),
+                engine.unwrap()
+            );
+        } else {
+            assert_eq!(rpc.function, func::FREE);
+            assert_eq!(bytes, free(count - i - 1));
+        }
+    }
+}
+
+#[test]
+fn copy_channel_allocations_use_the_descriptor_engine_at_every_level() {
+    let ids = [1, 9, 13, 14, 19, 22, 28, 29, 34, 38, 46, 51, 63];
+    for (node, engine) in [(1, 13), (2, 14), (5, 13), (6, 14), (7, 14), (8, 14)] {
+        for failed in 0..3 {
+            check_copy_channel(node, Some(engine), failed, &ids);
+        }
+    }
+}
+
+#[test]
+fn missing_or_reserved_copy_engines_issue_no_requests_or_mappings() {
+    check_copy_channel(1, None, 0, &[]);
+    check_copy_channel(1, None, 0, &[1, 9]);
+    check_copy_channel(2, None, 0, &[1, 9, 13]);
+    check_copy_channel(5, None, 0, &[1, 9]);
+    for node in 6..=8 {
+        check_copy_channel(node, None, 0, &[1, 9, 13]);
+    }
+}
+
+// The fixture supplies statuses but never executes or retires GPU work.
+fn copy_enable_attempt(token_status: u32, token: u32, service: bool, fail: usize, enabled: bool) {
+    copy_attempt(token_status, token, service, fail, enabled, None, false)
+}
+
+fn copy_attempt(
+    token_status: u32,
+    token: u32,
+    service: bool,
+    fail: usize,
+    enabled: bool,
+    release: Option<ReleaseCase>,
+    mdl: bool,
+) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::fifo::{NV_VIRTUAL_FUNCTION_DOORBELL_BAR0 as BELL, USERD_GP_PUT};
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
+    use nv_win_core::rmapi::engines::EngineInventory;
+    let mut f = Fixture::with_bar(0x1000000);
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let group = hw.next_rm_handle;
+    let channel = group + 1;
+    let asked = fail == 0 && token_status == 0 && token != 0;
+    let count = if asked {
+        5
+    } else if (1..=2).contains(&fail) {
+        2
+    } else if fail != 0 {
+        3
+    } else {
+        4
+    };
+    for i in 0..count {
+        let mut body = [0; 64];
+        let (function, len) = if i < 3 {
+            let h = RmAllocHeader {
+                client: 123,
+                parent: if i == 0 { 234 } else { group + i - 1 },
+                object: group + i,
+                class: [0xa06c, 0xca6f, 0xcab5][i as usize],
+                status: 0,
+                params_size: 0,
+            };
+            (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
+        } else {
+            let mut h = if i == 3 {
+                RmControlHeader::request(123, channel, 0xc36f0108, 4, 0)
+            } else {
+                RmControlHeader::request(123, group, 0xa06c0101, 3, 0)
+            };
+            h.status = if i == 3 {
+                token_status
+            } else if enabled {
+                0
+            } else {
+                0x56
+            };
+            let word = token.to_le_bytes();
+            let p = if i == 3 { &word[..] } else { &[1, 0, 0][..] };
+            (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
+        };
+        let mut rpc = RpcHeader::request(function, len as u32, i, 0);
+        rpc.rpc_result = 0;
+        pack_message_620(f.page(i), NVDM_TYPE_RM_RPC, &rpc, &body[..len], false, None).unwrap();
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let mut inventory = EngineInventory::from_compact_mask([0x6202, 0]).unwrap();
+    inventory.discover_associations(|_, p| {
+        if p[8] == 0 {
+            p[12] = 1;
+            p[16] = 9;
+        }
+        Ok(NvStatus::OK)
+    });
+    s.r620_engines = Some(inventory);
+    hw.vaspaces[0].in_use = true;
+    hw.vaspaces[0].record_directory(123, 234, 345);
+    hw.vaspaces[0].kmd_pd0_dma =
+        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    let mut table = unsafe { DmaAllocation::alloc_coherent(65536, DEFAULT_DMA_MAX_PHYS) }.unwrap();
+    let mut owner = ServiceChildren {
+        parent: channel,
+        fail,
+        ..Default::default()
+    };
+    if service {
+        let kind = nv_win_core::wddm_state::PagingQueueKind::from_policy(true, false);
+        install_surface(hw, s, &mut owner, &mut table, mdl, kind);
+    }
+    let result = unsafe {
+        hw.ensure_channel_live(
+            s,
+            &mut f.bar,
+            11,
+            nv_win_core::wddm_state::PAGING_NODE,
+            0,
+            0,
+        )
+    };
+    assert_eq!(result, enabled.then_some(0));
+    assert_eq!(hw.find_channel(11), enabled.then_some(0));
+    let ch = &hw.channels[0];
+    assert!(ch.in_use);
+    assert_eq!(ch.ready, enabled);
+    assert_eq!(ch.gp_put, u32::from(enabled));
+    assert_eq!(f.bar.read32(BELL), if enabled { token } else { 0 });
+    if service {
+        let expected = [0x5080, channel + 2, channel + 1];
+        assert_eq!(owner.calls, &expected[..if fail == 0 { 3 } else { fail }]);
+        check_queue_frames(hw);
+        assert!(ch.gpfifo_dma.is_none());
+        let gp = hw.queue_mapping(0).unwrap();
+        assert_eq!(
+            (
+                gp.size(),
+                ch.fence_pb_va == ch.gpfifo_va + 131072,
+                queue_pages(hw)
+            ),
+            (176128, true, 43)
+        );
+        assert!(ch.fence_pb_dma.is_none() && ch.sem_dma.is_none());
+        if enabled {
+            let bytes = unsafe { core::slice::from_raw_parts(gp.as_ptr(), gp.size()) };
+            let put = unsafe {
+                ch.userd_dma
+                    .as_ref()
+                    .unwrap()
+                    .as_ptr()
+                    .add(USERD_GP_PUT as usize)
+                    .cast::<u32>()
+                    .read_volatile()
+            };
+            assert_eq!(put, 1);
+            assert_eq!(
+                u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                (16u64 << 40) | (ch.fence_pb_va + 128)
+            );
+            assert_eq!(&bytes[0x20040..0x20044], &u32::MAX.to_le_bytes());
+            for (i, w) in [0x20018000u32, 0xcab5, 0x2001a000, 1].iter().enumerate() {
+                let at = 0x20080 + i * 4;
+                assert_eq!(&bytes[at..at + 4], &w.to_le_bytes());
+            }
+            assert_eq!(ch.primary_receipt(), Some(0));
+        }
+    }
+    let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let commands: std::vec::Vec<_> = (3..sent)
+        .map(|i| {
+            let off = s.queues.cmdq_entry(i) as usize;
+            let (_, rpc, p) = unpack_message_620(&mem[off..off + MSG_PAGE_BYTES], false).unwrap();
+            assert_eq!((rpc.function, rpc.sequence), (func::GSP_RM_CONTROL, i));
+            let (h, b) = RmControlHeader::decode(p).unwrap();
+            (h.object, h.cmd, b)
+        })
+        .collect();
+    let mut expected = if fail == 0 {
+        std::vec![(channel, 0xc36f0108, &[0; 4][..])]
+    } else {
+        std::vec![]
+    };
+    if asked {
+        expected.push((group, 0xa06c0101, &[1, 0, 0][..]));
+    }
+    assert_eq!(commands, expected);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
+    if let Some(case) = release {
+        if case == ReleaseCase::Adapter {
+            stop_adapter(manager, &mut f, count, group, mdl);
+            return;
+        }
+        retire_copy(hw, &mut f, &mut owner, case, count, service);
+        if service {
+            check_provider(mdl, false);
+        }
+        if service && case == ReleaseCase::Clean {
+            retire_directory(hw, &mut f, mdl);
+        } else if case != ReleaseCase::Clean {
+            let pinned = crate::host::pool_balance();
+            let head = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+            // Previously a failed service release kept the channel in
+            // use but the adapter-wide path then destroyed its page table.
+            assert!(!unsafe { HwExecManager::teardown_and_free(manager, None, &mut f.bar) });
+            assert_eq!(
+                crate::host::pool_balance(),
+                pinned,
+                "lost owner for {case:?}"
+            );
+            let held = unsafe { &*manager };
+            assert!(held.channels[0].in_use && held.vaspaces[0].in_use);
+            if service {
+                assert_eq!(queue_pages(held), 43);
+                check_provider(mdl, false);
+            }
+            assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), head);
+        }
+    }
+    // No poller or hardware. No dependency on successful scheduling for ownership.
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    if service {
+        check_provider(mdl, true);
+    }
+}
+
+// The service is withdrawn under the manager lock before releasing any
+// children (621.01 140e00760). These are fault injections on our delegated
+// backend. A response to FREE is not a physical completion observation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseCase {
+    Adapter,
+    NoSession,
+    WrongClient,
+    Stop,
+    Copy,
+    Software,
+    Channel,
+    Group,
+    Clean,
+}
+
+fn retire_copy(
+    hw: &mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    owner: &mut ServiceChildren,
+    case: ReleaseCase,
+    first: u32,
+    service: bool,
+) {
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
+    use ReleaseCase::*;
+    let channel = owner.parent;
+    let group = channel - 1;
+    let mut expected = std::vec::Vec::new();
+    for step in [Stop, Copy, Channel, Group] {
+        if matches!(case, NoSession | WrongClient) {
+            break;
+        }
+        let slot = first + expected.len() as u32;
+        let mut body = [0; 64];
+        let (function, len) = if step == Stop {
+            let h = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0);
+            (func::GSP_RM_CONTROL, h.encode(&[0], &mut body).unwrap())
+        } else {
+            let (parent, object) = match step {
+                Copy => (channel, channel + 1),
+                Channel => (group, channel),
+                Group => (234, group),
+                _ => unreachable!(),
+            };
+            (
+                func::FREE,
+                FreePayload {
+                    client: 123,
+                    parent,
+                    object,
+                    status: 0,
+                }
+                .encode(&mut body)
+                .unwrap(),
+            )
+        };
+        let mut rpc = RpcHeader::request(function, len as u32, slot, 0);
+        rpc.rpc_result = if step == case { 0x56 } else { 0 };
+        pack_message_620(
+            f.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &body[..len],
+            false,
+            None,
+        )
+        .unwrap();
+        expected.push((function, body[..len].to_vec()));
+        if step == case || step == Copy && case == Software {
+            break;
+        }
+    }
+    if case == Software {
+        owner.fail = 4;
+    }
+    let s = unsafe { &mut *f.session };
+    if case == WrongClient {
+        s.static_info.internal_client += 1;
+    }
+    let limit = first + expected.len() as u32;
+    crate::host::script_reply_tail(Some(limit));
+    unsafe {
+        hw.destroy_channel(
+            (case != NoSession).then_some(&mut *s),
+            &mut f.bar,
+            u64::MAX,
+            11,
+        );
+    }
+    crate::host::script_reply_tail(None);
+    let ch = &hw.channels[0];
+    assert!(
+        !ch.ready && hw.find_channel(11).is_none(),
+        "admission after {case:?}"
+    );
+    assert!(!ch.primary_bound(), "producer after {case:?}");
+    assert_eq!(ch.in_use, case != Clean, "missing owner after {case:?}");
+    assert_eq!(ch.userd_dma.is_some(), case != Clean);
+    if service {
+        assert!(ch.gpfifo_dma.is_none());
+        assert!(hw.queue_mapping(0).is_some());
+        assert_eq!(queue_pages(hw), 43);
+    } else {
+        assert_eq!(ch.gpfifo_dma.is_some(), case != Clean);
+        assert!(hw.queue_mapping(0).is_none());
+    }
+    assert_eq!(
+        f.bar.read32(NV_PGSP_QUEUE_HEAD_0),
+        limit,
+        "unexpected release after {case:?}"
+    );
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), limit);
+    let emitted = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (n, (func, body)) in expected.iter().enumerate() {
+        let slot = first + n as u32;
+        let at = s.queues.cmdq_entry(slot) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&emitted[at..at + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (slot, *func));
+        assert_eq!(payload, body);
+    }
+    let released = service && matches!(case, Software | Channel | Group | Clean);
+    assert_eq!(
+        owner.calls.iter().filter(|&&h| h == 0xffff).count(),
+        usize::from(released)
+    );
+    if matches!(case, Stop | Copy | Software | Channel | Group | Clean) {
+        // An ambiguous failure cannot be retried against a recycled handle.
+        unsafe {
+            hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11);
+        }
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
+        assert_eq!(
+            owner.calls.iter().filter(|&&h| h == 0xffff).count(),
+            usize::from(released)
+        );
+    }
+}
+
+// The simulated RM owns the directory beyond channel release. A
+// retained directory or a failed release must keep all 43 pages pinned.
+fn retire_directory(hw: &mut crate::hw_exec::HwExecManager, f: &mut Fixture, mdl: bool) {
+    use nv_win_core::gpu::gsp_rpc::FreePayload;
+    let start = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    // A recycled session must never free another client's VA.
+    let session = unsafe { &mut *f.session };
+    for (client, device) in [(987, 234), (123, 987)] {
+        session.static_info.internal_client = client;
+        session.static_info.internal_device = device;
+        hw.reclaim_directory(0, 0, Some(session), &mut f.bar);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start, "foreign release");
+        check_queue_frames(hw);
+    }
+    session.static_info.internal_client = 123;
+    session.static_info.internal_device = 234;
+    hw.reclaim_directory(0, 1, Some(unsafe { &mut *f.session }), &mut f.bar);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), start);
+    assert!(hw.take_retired_queue().is_none());
+    check_queue_frames(hw);
+    for (slot, status) in [(start, 0x56), (start + 1, 0)] {
+        let mut body = [0; 64];
+        let n = FreePayload {
+            client: 123,
+            parent: 234,
+            object: 345,
+            status: 0,
+        }
+        .encode(&mut body)
+        .unwrap();
+        let mut header = RpcHeader::request(func::FREE, n as u32, slot, 0);
+        header.rpc_result = status;
+        pack_message_620(
+            f.page(slot),
+            NVDM_TYPE_RM_RPC,
+            &header,
+            &body[..n],
+            false,
+            None,
+        )
+        .unwrap();
+        crate::host::script_reply_tail(Some(slot + 1));
+        hw.reclaim_directory(0, 0, Some(unsafe { &mut *f.session }), &mut f.bar);
+        crate::host::script_reply_tail(None);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), slot + 1);
+        assert_eq!(hw.vaspaces[0].in_use, status != 0);
+        check_provider(mdl, false);
+        if status != 0 {
+            check_queue_frames(hw);
+            assert!(hw.take_retired_queue().is_none());
+        }
+    }
+    assert_eq!(queue_pages(hw), 0);
+    crate::host::set_irql(2);
+    let blocked = hw.take_retired_queue();
+    crate::host::set_irql(0);
+    assert!(blocked.is_none());
+    let retired = hw.take_retired_queue().unwrap();
+    assert!(hw.take_retired_queue().is_none());
+    check_provider(mdl, false);
+    drop(retired);
+    check_provider(mdl, true);
+}
+
+#[test]
+fn registered_release_withdraws_before_freeing_children() {
+    use ReleaseCase::*;
+    for case in [
+        Software,
+        NoSession,
+        WrongClient,
+        Stop,
+        Copy,
+        Channel,
+        Group,
+        Clean,
+    ] {
+        for mdl in [false, true] {
+            let before = crate::host::pool_balance();
+            copy_attempt(0, 0x400d0007, true, 0, true, Some(case), mdl);
+            assert_eq!(crate::host::pool_balance(), before);
+        }
+    }
+}
+
+#[test]
+fn grouped_copy_obtains_a_submit_token_before_its_single_schedule() {
+    for service in [false, true] {
+        copy_enable_attempt(0x56, 0, service, 0, false);
+        copy_enable_attempt(0, 0, service, 0, false);
+        copy_enable_attempt(0, 0x400d_0007, service, 0, false);
+    }
+}
+
+#[test]
+fn service_requires_both_owned_bindings_then_publishes_once() {
+    for fail in 1..=3 {
+        copy_enable_attempt(0, 0x400d0007, true, fail, false);
+    }
+    copy_enable_attempt(0, 0x400d0007, true, 0, true);
+}
+
+// Script replies through the first rejected token or group enable,
+// so no kick is possible. These are the existing port's physical
+// channels. Logical GP descriptors do not identify group owners.
+fn gr_token_failure(stop: usize, release: Option<usize>) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, RmAllocHeader, RmControlHeader};
+    use nv_win_core::rmapi::engines::EngineInventory;
+    let mut f = Fixture::new();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    assert!(!manager.is_null());
+    let hw = unsafe { &mut *manager };
+    let g = hw.next_rm_handle;
+    let a = g + 1;
+    let b = g + 7;
+    let c = g + 9;
+    const PROMOTE: u32 = 0x2080_012b;
+    const TOKEN: u32 = 0xc36f_0108;
+    const ENABLE: u32 = 0xa06c_0101;
+    let packets = [
+        (0xa06c, g, 234),
+        (0xca6f, a, g),
+        (PROMOTE, 999, 0),
+        (0xcab5, a + 1, a),
+        (0xcd40, a + 2, a),
+        (0x902d, a + 3, a),
+        (0xce97, a + 4, a),
+        (0xcec0, a + 5, a),
+        (PROMOTE, 999, 0),
+        (TOKEN, a, 0),
+        (0xca6f, b, g),
+        (0xcec0, b + 1, b),
+        (PROMOTE, 999, 0),
+        (TOKEN, b, 0),
+        (0xca6f, c, g),
+        (0xcec0, c + 1, c),
+        (PROMOTE, 999, 0),
+        (TOKEN, c, 0),
+        (ENABLE, g, 0),
+    ];
+    let cutoff = packets
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches!(p.0, TOKEN | ENABLE))
+        .nth(stop)
+        .unwrap()
+        .0;
+    let packets = &packets[..=cutoff];
+    let count = packets.len() as u32;
+    for (i, &(op, object, parent)) in packets.iter().enumerate() {
+        let mut body = [0; 0x280];
+        let (function, len) = if parent != 0 {
+            let h = RmAllocHeader {
+                client: 123,
+                parent,
+                object,
+                class: op,
+                status: 0,
+                params_size: 0,
+            };
+            (func::GSP_RM_ALLOC, h.encode(&[], &mut body).unwrap())
+        } else {
+            let t = (0x4000_0000 | (object - g)).to_le_bytes();
+            let p = match op {
+                PROMOTE => &[0; 0x230][..],
+                TOKEN => &t[..],
+                ENABLE => &[1, 0, 0][..],
+                _ => unreachable!(),
+            };
+            let mut h = RmControlHeader::request(123, object, op, p.len() as u32, 0);
+            if i + 1 == packets.len() {
+                h.status = 0x56;
+            }
+            (func::GSP_RM_CONTROL, h.encode(p, &mut body).unwrap())
+        };
+        let mut rpc = RpcHeader::request(function, len as u32, i as u32, 0);
+        rpc.rpc_result = 0;
+        pack_message_620(
+            f.page(i as u32),
+            NVDM_TYPE_RM_RPC,
+            &rpc,
+            &body[..len],
+            false,
+            None,
+        )
+        .unwrap();
+    }
+    f.bar.write32(NV_PGSP_QUEUE_TAIL_0, count);
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.static_info.internal_subdevice = 999;
+    s.ready = true;
+    let mut inventory = EngineInventory::from_compact_mask([0x6202, 0]).unwrap();
+    inventory.discover_associations(|_, p| {
+        if p[8] == 0 {
+            p[12] = 1;
+            p[16] = 9;
+        }
+        Ok(NvStatus::OK)
+    });
+    s.r620_engines = Some(inventory);
+    hw.vaspaces[0].in_use = true;
+    hw.vaspaces[0].record_directory(123, 234, 345);
+    hw.vaspaces[0].kmd_pd0_dma =
+        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    hw.gr_global.queried = true;
+    hw.gr_global.main_size = 4096;
+    let result = unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) };
+    let sent = f.bar.read32(NV_PGSP_QUEUE_HEAD_0);
+    let mem = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    let mut observed = std::vec::Vec::new();
+    for i in 0..sent {
+        let off = s.queues.cmdq_entry(i) as usize;
+        let (_, rpc, p) = unpack_message_620(&mem[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!(rpc.sequence, i);
+        observed.push(match rpc.function {
+            func::GSP_RM_ALLOC => {
+                let (h, _) = RmAllocHeader::decode(p).unwrap();
+                (h.class, h.object, h.parent)
+            }
+            func::GSP_RM_CONTROL => {
+                let (h, _) = RmControlHeader::decode(p).unwrap();
+                (h.cmd, h.object, 0)
+            }
+            other => (other, 0, 0),
+        });
+    }
+    assert_eq!(observed, packets);
+    assert_eq!(result, None);
+    assert!(hw.find_channel(11).is_none());
+    assert!(hw.channels[0].in_use && !hw.channels[0].ready);
+    let ch = &hw.channels[0];
+    assert_eq!(ch.gp_put, 0);
+    assert_eq!(ch.num_siblings, stop.saturating_sub(1) as u8);
+    assert_eq!(ch.work_submit_token != 0, stop > 0);
+    for (i, slot) in [nv_win_core::wddm_state::GP_PRODUCER, 2]
+        .iter()
+        .copied()
+        .enumerate()
+    {
+        let sib = &ch.siblings[slot];
+        assert_eq!(sib.chan_handle != 0, stop > i);
+        assert_eq!(sib.gpfifo_dma.is_some(), stop > i);
+        assert_eq!(sib.work_submit_token != 0, stop > i + 1);
+        assert!(!sib.ready);
+        assert_eq!(sib.gp_put, 0);
+    }
+    assert_eq!(
+        unsafe { hw.ensure_channel_live(s, &mut f.bar, 11, 0, 0, 9) },
+        None
+    );
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), sent);
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), count);
+    if let Some(fail) = release {
+        gr_release(hw, &mut f, g, count, fail);
+    }
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+}
+
+#[test]
+fn gr_construction_orders_member_tokens() {
+    for stop in 0..4 {
+        gr_token_failure(stop, None);
+    }
+}
+
+// 621.01 1402fa195, 1402fe277 and 1402e3e24. Both release wrappers
+// preserve the same header result. P+0c is read for a diagnostic only.
+#[test]
+fn release_uses_the_provider_result_independent_of_the_diagnostic_word() {
+    use nv_win_core::gpu::gsp_rpc::{FreePayload, FREE_PAYLOAD_BYTES};
+    for (raw, returned) in [
+        (0, 0),
+        (0x56, 0x56),
+        (0xfeffffff, 0xfeffffff),
+        (0xff000000, 0xffff),
+        (0xff100009, 0xff100009),
+        (0xffffffff, 0xffff),
+    ] {
+        for diagnostic in [None, Some(0), Some(0x40), Some(0x56)] {
+            let mut f = Fixture::new();
+            let mut bytes = [0; FREE_PAYLOAD_BYTES];
+            let len = diagnostic.map_or(0, |status| {
+                FreePayload {
+                    client: 1,
+                    parent: 2,
+                    object: 3,
+                    status,
+                }
+                .encode(&mut bytes)
+                .unwrap()
+            });
+            let mut rpc = RpcHeader::request(func::FREE, len as u32, 0, 0);
+            rpc.rpc_result = raw;
+            pack_message_620(
+                f.page(0),
+                NVDM_TYPE_RM_RPC,
+                &rpc,
+                &bytes[..len],
+                false,
+                None,
+            )
+            .unwrap();
+            f.bar.write32(NV_PGSP_QUEUE_TAIL_0, 1);
+            let s = unsafe { &mut *f.session };
+            s.ready = true;
+            assert_eq!(
+                s.forward_rm_free_live(&mut f.bar, 1, 2, 3),
+                Ok(NvStatus(returned)),
+                "provider {raw:x}, diagnostic {diagnostic:?}"
+            );
+            assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), 1);
+        }
+    }
+}
+
+#[test]
+fn delegated_channel_with_no_session_keeps_siblings_and_dma() {
+    use crate::hw_exec::HwExecManager;
+    let initial = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    let hw = unsafe { &mut *manager };
+    let mut bar = MappedBar0::unmapped();
+    hw.vaspaces[0].in_use = true;
+    let ch = &mut hw.channels[0];
+    ch.in_use = true;
+    ch.ready = true;
+    ch.context_handle = 12;
+    ch.chan_handle = 73;
+    ch.tsg_handle = 72;
+    ch.num_siblings = 1;
+    ch.siblings[0].chan_handle = 74;
+    ch.siblings[0].sem_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    ch.userd_dma = unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    assert_eq!(crate::host::pool_balance(), initial + 3);
+    unsafe { hw.destroy_channel(None, &mut bar, 0, 12) };
+    let ch = &hw.channels[0];
+    assert!(ch.in_use && !ch.ready);
+    assert_eq!(ch.siblings[0].chan_handle, 74);
+    assert!(ch.siblings[0].sem_dma.is_some() && ch.userd_dma.is_some());
+    assert!(hw.vaspaces[0].in_use);
+    assert_eq!(crate::host::pool_balance(), initial + 3);
+    // Discard this artificial tree only at fixture shutdown.
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), initial);
+}
+
+#[test]
+fn delegated_release_rejects_ambiguous_replies_and_preserves_parents() {
+    use ReleaseCase::*;
+    for case in [Stop, Copy, Channel, Group, NoSession, WrongClient, Clean] {
+        let before = crate::host::pool_balance();
+        copy_attempt(0, 0x400d0007, false, 0, true, Some(case), false);
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+// Start from the real allocation path with two member channels. No
+// successful scheduling or simulated hardware retirement is required.
+// This is the port's delegated transport, distinct from local RM.
+fn gr_release(
+    hw: &mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    group: u32,
+    first: u32,
+    fail: usize,
+) {
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
+    let a = group + 1;
+    let b = group + 7;
+    let c = group + 9;
+    // Siblings are stored by engine slot, 2 before 31. The STOPs
+    // precede eviction, channel children, channel and group release.
+    let mut script = std::vec::Vec::new();
+    for channel in [c, b, a] {
+        let mut buf = [0; 64];
+        let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+            .encode(&[0], &mut buf)
+            .unwrap();
+        script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    }
+    let eviction = [1u32, 123, 0, 123, a].map(u32::to_le_bytes);
+    let mut buf = [0; 64];
+    let n = RmControlHeader::request(123, 999, 0x2080012c, 20, 0)
+        .encode(eviction.as_flattened(), &mut buf)
+        .unwrap();
+    script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    for (parent, object) in [
+        (a, a + 5),
+        (a, a + 4),
+        (a, a + 2),
+        (a, a + 3),
+        (a, a + 1),
+        (group, a),
+        (c, c + 1),
+        (group, c),
+        (b, b + 1),
+        (group, b),
+        (234, group),
+    ] {
+        let n = FreePayload {
+            client: 123,
+            parent,
+            object,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push((func::FREE, buf[..n].to_vec()));
+    }
+    assert_eq!(script.len(), 15);
+    let expected = (fail + 1).min(script.len());
+    let limit = first + expected as u32;
+    for (i, (func, payload)) in script.iter().take(expected).enumerate() {
+        let seq = first + i as u32;
+        let mut rpc = RpcHeader::request(*func, payload.len() as u32, seq, 0);
+        rpc.rpc_result = if i == fail { 0x56 } else { 0 };
+        pack_message_620(f.page(seq), NVDM_TYPE_RM_RPC, &rpc, payload, false, None).unwrap();
+    }
+    let before = crate::host::pool_balance();
+    let s = unsafe { &mut *f.session };
+    crate::host::script_reply_tail(Some(limit));
+    unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+    crate::host::script_reply_tail(None);
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit, "release {fail}");
+    assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), limit);
+    let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (i, (func, body)) in script.iter().take(expected).enumerate() {
+        let seq = first + i as u32;
+        let off = s.queues.cmdq_entry(seq) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (seq, *func), "index {i}");
+        assert_eq!(payload, body, "index {i}");
+    }
+    let held = fail < script.len();
+    assert_eq!(hw.channels[0].in_use, held);
+    assert_eq!(hw.channels[0].userd_dma.is_some(), held);
+    assert!(hw.find_channel(11).is_none());
+    assert!(hw.vaspaces[0].in_use);
+    if held {
+        assert_eq!(crate::host::pool_balance(), before);
+        unsafe { hw.destroy_channel(Some(s), &mut f.bar, u64::MAX, 11) };
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), limit);
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn grouped_release_checks_every_member_control_and_free_reply() {
+    let before = crate::host::pool_balance();
+    for fail in 0..=15 {
+        gr_token_failure(3, Some(fail));
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}
+
+#[test]
+fn directory_refuses_foreign_rm_owner() {
+    copy_attempt(
+        0,
+        0x400d0007,
+        true,
+        0,
+        true,
+        Some(ReleaseCase::Clean),
+        false,
+    );
+}
+
+#[test]
+fn lost_directory_reply_does_not_allow_a_duplicate_free() {
+    use crate::hw_exec::HwExecManager;
+    let mut f = Fixture::new();
+    let s = unsafe { &mut *f.session };
+    s.static_info.internal_client = 123;
+    s.static_info.internal_device = 234;
+    s.ready = true;
+    let before = crate::host::pool_balance();
+    let manager = unsafe { HwExecManager::alloc_uninit() };
+    let hw = unsafe { &mut *manager };
+    hw.vaspaces[0].in_use = true;
+    hw.vaspaces[0].record_directory(123, 234, 345);
+    hw.vaspaces[0].kmd_pd0_dma =
+        unsafe { DmaAllocation::alloc_coherent(4096, DEFAULT_DMA_MAX_PHYS) };
+    // The command is published, but there is no reply.
+    for _ in 0..2 {
+        hw.reclaim_directory(0, 0, Some(s), &mut f.bar);
+        assert!(hw.vaspaces[0].in_use);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
+        assert_eq!(crate::host::pool_balance(), before + 2);
+    }
+    assert!(!unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) });
+    assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), 1);
+    unsafe {
+        core::ptr::drop_in_place(manager);
+        ExFreePoolWithTag(manager.cast(), NVWIN_POOL_TAG);
+    }
+    assert_eq!(crate::host::pool_balance(), before);
+}
+
+// Use the adapter-wide path without a prior DestroyContext. Reject
+// directory release once. Only its owner may be retried after rejection.
+fn stop_adapter(
+    manager: *mut crate::hw_exec::HwExecManager,
+    f: &mut Fixture,
+    first: u32,
+    group: u32,
+    mdl: bool,
+) {
+    use crate::hw_exec::HwExecManager;
+    use nv_win_core::gpu::gsp_rpc::{unpack_message_620, FreePayload, RmControlHeader};
+    let channel = group + 1;
+    let mut script = std::vec::Vec::new();
+    let mut buf = [0; 64];
+    let n = RmControlHeader::request(123, channel, 0xa06f0112, 1, 0)
+        .encode(&[0], &mut buf)
+        .unwrap();
+    script.push((func::GSP_RM_CONTROL, buf[..n].to_vec()));
+    for (parent, object) in [
+        (channel, channel + 1),
+        (group, channel),
+        (234, group),
+        (234, 345),
+        (234, 345),
+    ] {
+        let n = FreePayload {
+            client: 123,
+            parent,
+            object,
+            status: 0,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        script.push((func::FREE, buf[..n].to_vec()));
+    }
+    for (i, (function, body)) in script.iter().enumerate() {
+        let slot = first + i as u32;
+        let mut rpc = RpcHeader::request(*function, body.len() as u32, slot, 0);
+        rpc.rpc_result = if i == 4 { 0x56 } else { 0 };
+        pack_message_620(f.page(slot), NVDM_TYPE_RM_RPC, &rpc, body, false, None).unwrap();
+    }
+    let s = unsafe { &mut *f.session };
+    for (count, freed) in [(5, false), (6, true)] {
+        crate::host::script_reply_tail(Some(first + count));
+        let result = unsafe { HwExecManager::teardown_and_free(manager, Some(s), &mut f.bar) };
+        crate::host::script_reply_tail(None);
+        assert_eq!(result, freed);
+        assert_eq!(f.bar.read32(NV_PGSP_QUEUE_HEAD_0), first + count);
+        assert_eq!(f.bar.read32(NV_PGSP_MSGQ_TAIL_0), first + count);
+        check_provider(mdl, freed);
+        if !freed {
+            let held = unsafe { &*manager };
+            assert!(!held.channels[0].in_use);
+            assert!(held.vaspaces[0].in_use);
+            check_queue_frames(held);
+        }
+    }
+    let bytes = unsafe { s.shm_dma.as_ref().unwrap().as_bytes() };
+    for (i, (func, body)) in script.iter().enumerate() {
+        let seq = first + i as u32;
+        let off = s.queues.cmdq_entry(seq) as usize;
+        let (_, rpc, payload) =
+            unpack_message_620(&bytes[off..off + MSG_PAGE_BYTES], false).unwrap();
+        assert_eq!((rpc.sequence, rpc.function), (seq, *func));
+        assert_eq!(payload, body);
+    }
+}
+
+#[test]
+fn adapter_stop_retries_only_rejected_directory_after_service_release() {
+    let before = crate::host::pool_balance();
+    for mdl in [false, true] {
+        copy_attempt(
+            0,
+            0x400d0007,
+            true,
+            0,
+            true,
+            Some(ReleaseCase::Adapter),
+            mdl,
+        );
+        assert_eq!(crate::host::pool_balance(), before);
+    }
+}

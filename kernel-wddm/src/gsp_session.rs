@@ -1,5 +1,5 @@
 //! NonPagedPool live GSP-RM DMA session (`shm` cmdq/msgq, Radix3, WPR2, LibOS3, FSP CoT,
-//! CPU sequencer, and clean teardown) for `DxgkDdiStartDevice` and `DxgkDdiStopDevice`.
+//! R620 GMCAPI initialization, and clean teardown) for `DxgkDdiStartDevice` and `DxgkDdiStopDevice`.
 
 use crate::dma::{DmaAllocation, DEFAULT_DMA_MAX_PHYS};
 use crate::firmware::{
@@ -20,30 +20,40 @@ use nv_win_core::gpu::chip_arch::ArchFamily;
 use nv_win_core::gpu::fsp::{self, COT_PACKET_BYTES, FRTS_BYTES};
 use nv_win_core::gpu::ga10x_gsp::{
     align_up, parse_riscv_bootloader, write_libos3_rmargs_r620_full, LibosR620InitArgs, Queues,
-    GSP_PAGE, LIBOS_LOG_BYTES,
+    R620QueueConfig, GSP_PAGE, LIBOS_LOG_BYTES,
 };
 use nv_win_core::gpu::gsp_boot::{
-    init_wpr_meta_gh100, is_wpr2_up, poll_gh100_bcr_boot_done, Gh100WprInputs, GspRadix3Layout,
-    PageRun, GB20X_NON_WPR_HEAP_SIZE, GB20X_PMU_RESERVED, GB20X_WPR_HEAP_SIZE,
-    NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO, NV_PGSP_FALCON_HWCFG2,
-    NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS, NV_PGSP_RISCV_CPUCTL,
-    RISCV_CPUCTL_ACTIVE, RISCV_CPUCTL_HALTED,
+    arguments::{FmcDescriptors, FmcPolicy, Region, RmBoot, RmBuffers, RmQueues},
+    is_wpr2_up, poll_gh100_bcr_boot_done, wpr, GspFwWprMeta, GspRadix3Layout, PageRun,
+    GB20X_PMU_RESERVED, NV_PFB_PRI_MMU_WPR2_ADDR_HI, NV_PFB_PRI_MMU_WPR2_ADDR_LO,
+    NV_PGSP_FALCON_HWCFG2, NV_PGSP_FALCON_MAILBOX0, NV_PGSP_FALCON_MAILBOX1, NV_PGSP_FALCON_OS,
+    NV_PGSP_RISCV_CPUCTL, RISCV_CPUCTL_ACTIVE, RISCV_CPUCTL_HALTED,
 };
 use nv_win_core::gpu::gsp_image::GspElfImage;
 use nv_win_core::gpu::gsp_live::{ConfidentialComputeState, LibosLogCursor, NV_PFB_PRI_MMU_CC_CTL};
+use nv_win_core::gpu::gsp_queue::{
+    receive_plaintext, CommandPages, CommandQueue, MessageCursor, PageWait, ReceivePages,
+    Registers, NO_MESSAGE,
+};
 use nv_win_core::gpu::gsp_rpc::{
     event, func, gmcapi_cmd, pack_gmcapi_620, pack_message_620, pack_rpc_chunk_620, unpack_raw_620,
-    BootPhase, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, RpcHeader, GMCAPI_HEADER_BYTES,
+    BootPhase, Error as RpcError, GmcApiHeader, GspStaticConfigInfo, GspSystemInfo, InitEffect,
+    R620Interfaces, R620StaticConfig, RecoveryEvent, RpcHeader, GMCAPI_HEADER_BYTES,
     MCTP_MAGIC_SEEN, MSG_ELEM_HDR_620_NO_ENC, MSG_PAGE_BYTES, NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC,
     NV_PGSP_CMDQ_TAIL_0, NV_PGSP_MSGQ_TAIL_0, NV_PGSP_QUEUE_HEAD_0, NV_PGSP_QUEUE_TAIL_0,
     RPC_HEADER_BYTES,
 };
-use nv_win_core::gpu::gsp_sequencer::{self, SequencerHost, REG_SAVE_AREA_LEN};
 use nv_win_core::gpu::{MmioAccess, ProbedIdentity};
 use nv_win_core::rmapi::{dispatch_escape_with_gsp, RmServer};
 
-/// Per-queue shared memory size (`256 KiB` = 1 header page + 63 ring pages of 4 KiB).
-const GSP_QUEUE_BYTES: u64 = 0x4_0000;
+/// Values captured from this PDO before the GSP session starts.
+pub(crate) struct BootBoard {
+    pub location: u64,
+    pub identity: [u32; 3],
+    pub passthrough: bool,
+    pub platform: nv_win_core::gpu::gsp_boot::request::PlatformRecord,
+}
+
 /// Maximum coherent DMA chunks for `.fwimage` (`24 * 1 MiB = 24 MiB` > 18 MiB `gsp_ga10x.bin`).
 const MAX_IMAGE_RUNS: usize = 24;
 /// Maximum coherent DMA chunks for `ucodes_ga10x.bin` (`64 * 1 MiB = 64 MiB` > 53.5 MiB).
@@ -51,9 +61,6 @@ const MAX_UCODES_RUNS: usize = 64;
 const IMAGE_RUN_BYTES: usize = 0x10_0000;
 /// Maximum single R620 RPC element size staged in NonPagedPool scratch (64 KiB = 16 pages).
 const SCRATCH_BYTES: usize = 16 * MSG_PAGE_BYTES;
-/// `NV_USABLE_FB_SIZE_IN_MB` register (`kmemsysReadUsableFbSize_GA102`).
-const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x0011_83a4;
-
 /// IRQL-safe microsecond delay: uses `ntoskrnl.exe!KeDelayExecutionThread` at `PASSIVE_LEVEL`
 /// and a bounded timestamp spin-wait at `>= DISPATCH_LEVEL`.
 #[inline(never)]
@@ -89,6 +96,109 @@ unsafe fn copy_to_dma(dst: *mut u8, src: &[u8]) {
     }
 }
 
+/// The queue state machine lives in the safe core. Keep only the checked
+/// coherent-memory boundary here, including a single aligned SEEN store.
+struct QueueDma<'a> {
+    shm: &'a mut DmaAllocation,
+    layout: Queues,
+}
+
+impl QueueDma<'_> {
+    fn offset(&self, slot: u32, tx: bool) -> Result<usize, NvStatus> {
+        let capacity = if tx {
+            self.layout.command_count
+        } else {
+            self.layout.message_count
+        };
+        if slot >= capacity {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let offset = if tx {
+            self.layout.cmdq_entry(slot)
+        } else {
+            self.layout.msgq_entry(slot)
+        } as usize;
+        if offset
+            .checked_add(MSG_PAGE_BYTES)
+            .is_none_or(|end| end > self.shm.size())
+        {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok(offset)
+    }
+}
+
+impl CommandPages for QueueDma<'_> {
+    #[inline(never)]
+    fn write_page(&mut self, slot: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        let off = self.offset(slot, true)?;
+        if bytes.len() > MSG_PAGE_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        // SAFETY: the command cursor reserved this complete page. Keep any
+        // scratch bytes from earlier replies out of the unused suffix.
+        unsafe {
+            let dst = self.shm.as_mut_ptr().add(off);
+            copy_to_dma(dst, bytes);
+            for i in bytes.len()..MSG_PAGE_BYTES {
+                ptr::write_volatile(dst.add(i), 0);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ReceivePages for QueueDma<'_> {
+    #[inline(never)]
+    fn copy_page(&self, slot: u32, page: &mut [u8]) -> Result<(), NvStatus> {
+        let off = self.offset(slot, false)?;
+        if page.len() != MSG_PAGE_BYTES {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        for (i, byte) in page.iter_mut().enumerate() {
+            // SAFETY: offset covers a full published page in this live allocation.
+            *byte = unsafe { ptr::read_volatile(self.shm.as_ptr().add(off + i)) };
+        }
+        Ok(())
+    }
+
+    fn mark_seen(&mut self, slot: u32) -> Result<(), NvStatus> {
+        let off = self.offset(slot, false)?;
+        // SAFETY: the allocation and the message page are both DWORD-aligned.
+        unsafe {
+            ptr::write_volatile(
+                self.shm.as_mut_ptr().add(off).cast::<u32>(),
+                MCTP_MAGIC_SEEN,
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct SlotTimer {
+    deadline: u64,
+}
+
+impl PageWait for SlotTimer {
+    fn start(&mut self, _previous_failure: bool) {
+        // 1406480e2 starts the normal 1,000,000 us timer for each slot.
+        // The previous failure flag affects diagnostics, not the input duration.
+        self.deadline = now_us().saturating_add(1_000_000);
+    }
+    fn retry(&mut self) -> bool {
+        if now_us() >= self.deadline {
+            return false;
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // The pause thunk at 1401c7672 has twenty PAUSE instructions.
+        for _ in 0..20 {
+            core::hint::spin_loop();
+        }
+        true
+    }
+}
+
 /// Volatile zero-fill (avoids SIMD/CRT memset).
 #[inline(never)]
 fn zero_bytes(buf: &mut [u8]) {
@@ -99,37 +209,8 @@ fn zero_bytes(buf: &mut [u8]) {
     }
 }
 
-/// Sequencer host for `EVENT_RUN_CPU_SEQUENCER (0x1002)` over live BAR0 MMIO.
-struct LiveSequencerHost<'a> {
-    bar0: &'a mut MappedBar0,
-    saved: [u32; REG_SAVE_AREA_LEN],
-}
-
-impl MmioAccess for LiveSequencerHost<'_> {
-    fn read32(&self, offset: u32) -> u32 {
-        self.bar0.read32(offset)
-    }
-    fn write32(&mut self, offset: u32, value: u32) {
-        self.bar0.write32(offset, value);
-    }
-}
-
-impl SequencerHost for LiveSequencerHost<'_> {
-    fn delay_us(&mut self, us: u32) {
-        sleep_us(u64::from(us.min(10_000)));
-    }
-    fn store_reg(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
-        if (index as usize) >= self.saved.len() {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        self.saved[index as usize] = value;
-        Ok(())
-    }
-    fn core_op(&mut self, op: u32) -> Result<(), NvStatus> {
-        klog::record(b"GspSeqOp", u64::from(op), 0, 0, 0);
-        Ok(())
-    }
-}
+// 1401b9d6f. Applies to both staging and response validation.
+const INIT_REPLY_CAPACITY: u32 = 0xc000;
 
 /// Decoded R620 incoming `msgq` element (either RM RPC `0x25` or GMCAPI `0x26`).
 enum Msg620 {
@@ -144,14 +225,18 @@ pub struct GspRuntimeSession {
     pub fsp_sent: bool,
     pub phase: BootPhase,
     pub queues: Queues,
-    /// Monotonic R620 V2 `cmdq` write pointer mirrored to `BAR0[NV_PGSP_QUEUE_HEAD_0]` (`0x110c00`).
-    pub cmdq_write_ptr: u32,
-    /// Monotonic R620 V2 `msgq` read pointer mirrored to `BAR0[NV_PGSP_MSGQ_TAIL_0]` (`0x110c84`).
-    pub msgq_read_ptr: u32,
+    commands: CommandQueue,
+    messages: MessageCursor,
     pub rpc_seq: u32,
     pub log_cursor: LibosLogCursor,
     pub cc_state: ConfidentialComputeState,
     pub static_info: GspStaticConfigInfo,
+    init_sequence: u32,
+    config: R620StaticConfig,
+    interfaces: R620Interfaces,
+    sizing_unit: u64,
+    /// Startup snapshot for GR discovery on this internal subdevice.
+    pub r620_engines: Option<nv_win_core::rmapi::engines::EngineInventory>,
     pub internal_subdevice: u32,
     pub shm_dma: Option<DmaAllocation>,
     pub rmargs_dma: Option<DmaAllocation>,
@@ -187,6 +272,16 @@ pub struct GspRuntimeSession {
 }
 
 impl GspRuntimeSession {
+    /// 14067a750 projects the UUID from this session's resident reply.
+    /// Never expose a partial response from a failed negotiation.
+    pub(crate) fn ordinary_uuid(&self) -> Option<[u8; 16]> {
+        if self.ready && self.phase == BootPhase::Ready {
+            self.config.uuid()
+        } else {
+            None
+        }
+    }
+
     /// Allocates and zero-initializes a `GspRuntimeSession` in NonPagedPool.
     #[inline(never)]
     pub unsafe fn alloc_uninit() -> *mut Self {
@@ -199,24 +294,17 @@ impl GspRuntimeSession {
         unsafe {
             ptr::write_bytes(ptr, 0, 1);
             (*ptr).phase = BootPhase::Reset;
-            (*ptr).queues = Queues::new(GSP_QUEUE_BYTES);
+            (*ptr).r620_engines = None;
+            let queues = Queues::r620(R620QueueConfig::default());
+            (*ptr).queues = queues;
+            (*ptr).commands = CommandQueue::new(queues.command_count);
+            (*ptr).messages = MessageCursor::new(queues.message_count);
             (*ptr).log_cursor = LibosLogCursor::new();
             (*ptr).cc_state = ConfidentialComputeState::new();
             (*ptr).static_info = GspStaticConfigInfo::default();
+            (*ptr).interfaces.bind(R620Interfaces::INITIAL);
         }
         ptr
-    }
-
-    /// Writes a 32-bit word into `shm_dma` at byte offset `off` with a volatile store.
-    #[inline]
-    fn shm_wr32(&mut self, off: u64, val: u32) {
-        let Some(shm) = self.shm_dma.as_mut() else {
-            return;
-        };
-        if (off as usize) + 4 > shm.size() {
-            return;
-        }
-        unsafe { ptr::write_volatile(shm.as_mut_ptr().add(off as usize).cast::<u32>(), val) };
     }
 
     /// Drains any pending async GSP-RM `msgq` events (e.g. Xid / MMU fault / RC_TRIGGERED) and logs them.
@@ -226,33 +314,11 @@ impl GspRuntimeSession {
             return;
         }
         let mut n = 0u32;
-        while n < 16 && self.msgq_used(bar0) > 0 {
+        while n < 16 {
             match self.recv_msg_620(bar0, 0) {
-                Ok(Some(Msg620::Rpc(hdr, body_off))) => {
-                    let b = &self.scratch[body_off..];
-                    let w0 = if b.len() >= 4 {
-                        u32::from_le_bytes(b[0..4].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let w1 = if b.len() >= 8 {
-                        u32::from_le_bytes(b[4..8].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    let w2 = if b.len() >= 12 {
-                        u32::from_le_bytes(b[8..12].try_into().unwrap())
-                    } else {
-                        0
-                    };
-                    klog::record(
-                        b"GspEvt",
-                        u64::from(hdr.function),
-                        u64::from(w0),
-                        u64::from(w1),
-                        u64::from(w2),
-                    );
-                }
+                // The common receive path observes exceptions before
+                // scratch reuse. The second tuple member is a length.
+                Ok(Some(Msg620::Rpc(_, _))) => {}
                 Ok(Some(Msg620::GmcApi(hdr, _))) => {
                     klog::record(
                         b"GspGmc",
@@ -268,25 +334,16 @@ impl GspRuntimeSession {
         }
     }
 
-    /// Number of occupied 4 KiB pages waiting in `msgq` (R620 V2 monotonic BAR0 `0x110c80`).
-    /// Guards against PRI fault / reset values (`used > count` treated as 0, matching `621.01` `0x14095bce4`).
-    #[inline]
+    /// An observation for the DPC. Only a real consumer may update the cache.
     pub fn msgq_used(&self, bar0: &MappedBar0) -> u32 {
-        let cnt = self.queues.count;
-        if cnt == 0 {
-            return 0;
+        let mut snapshot = self.messages;
+        if snapshot.capacity() != 0 {
+            snapshot.refresh(bar0.read32(NV_PGSP_QUEUE_TAIL_0));
         }
-        let wr = bar0.read32(NV_PGSP_QUEUE_TAIL_0);
-        let used = wr.wrapping_sub(self.msgq_read_ptr);
-        if used > cnt {
-            0
-        } else {
-            used
-        }
+        snapshot.available()
     }
 
-    /// Writes packed `self.scratch[..total]` (`pages` 4 KiB slots) into `cmdq` using R620 V2
-    /// monotonic BAR0 indexing (`cmdq_write_ptr` -> `0x110c00`, `cmdq_read_ptr` <- `0x110c04`).
+    /// Enqueue all pages or leave the device-visible head unchanged.
     #[inline(never)]
     fn enqueue_scratch_cmdq(
         &mut self,
@@ -294,65 +351,34 @@ impl GspRuntimeSession {
         total: usize,
         pages: u32,
     ) -> Result<(), NvStatus> {
-        let q = self.queues;
-        let cnt = q.count;
-        if cnt == 0 || pages == 0 || pages >= cnt {
+        if pages == 0 || total.div_ceil(MSG_PAGE_BYTES) != pages as usize {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-
-        let deadline = now_us().saturating_add(2_000_000);
-        loop {
-            let used = match bar0.as_deref() {
-                Some(b0) => {
-                    let rd = b0.read32(NV_PGSP_CMDQ_TAIL_0);
-                    let u = self.cmdq_write_ptr.wrapping_sub(rd);
-                    if u > cnt {
-                        0
-                    } else {
-                        u
-                    }
-                }
-                None => self.cmdq_write_ptr,
-            };
-            let free = cnt.saturating_sub(1).saturating_sub(used);
-            if free >= pages {
-                break;
-            }
-            if now_us() >= deadline {
-                return Err(NvStatus::TIMEOUT);
-            }
-            sleep_us(500);
-        }
-
-        let Some(shm) = self.shm_dma.as_mut() else {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
+        let frame = self
+            .scratch
+            .get(..total)
+            .ok_or(NvStatus::INVALID_ARGUMENT)?;
+        let mut dma = QueueDma {
+            shm: self
+                .shm_dma
+                .as_mut()
+                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?,
+            layout: self.queues,
         };
-        let shm_ptr = shm.as_mut_ptr();
-        let mut src_off = 0usize;
-        let base_w = self.cmdq_write_ptr;
-        for p in 0..pages {
-            let slot = base_w.wrapping_add(p) % cnt;
-            let dst_off = q.cmdq_entry(slot) as usize;
-            let chunk = (total - src_off).min(MSG_PAGE_BYTES);
-            unsafe {
-                copy_to_dma(
-                    shm_ptr.add(dst_off),
-                    &self.scratch[src_off..src_off + chunk],
-                );
-                let mut z = chunk;
-                while z < MSG_PAGE_BYTES {
-                    ptr::write_volatile(shm_ptr.add(dst_off + z), 0);
-                    z += 1;
-                }
-            }
-            src_off += chunk;
+        let mut port = Registers::commands(bar0, 0)?;
+        let result = self
+            .commands
+            .send(&mut port, &mut dma, frame, &mut SlotTimer::default());
+        if result == Err(NvStatus(3)) && self.commands.failures() == 1 {
+            klog::record(
+                b"GspTxWait",
+                u64::from(pages),
+                u64::from(self.commands.cursor().position()),
+                u64::from(self.commands.cursor().cached_peer()),
+                0,
+            );
         }
-        self.cmdq_write_ptr = base_w.wrapping_add(pages);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        if let Some(b0) = bar0 {
-            b0.write32(NV_PGSP_QUEUE_HEAD_0, self.cmdq_write_ptr);
-        }
-        Ok(())
+        result
     }
 
     /// Enqueues one R620 MCTP+NVDM RM RPC into `shm` `cmdq` and optionally advances `NV_PGSP_QUEUE_HEAD_0`.
@@ -374,9 +400,10 @@ impl GspRuntimeSession {
             None,
         )
         .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
+        // 1401b3550 commits the sequence before 1401b9e90, even
+        // when an occupied ring prevents publication.
+        self.rpc_seq = seq.wrapping_add(1);
         self.enqueue_scratch_cmdq(bar0, total, pages)?;
-        // Linux nvdriver PR #791: advance rpc_seq only after publication succeeds.
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
         Ok(seq)
     }
 
@@ -390,87 +417,98 @@ impl GspRuntimeSession {
     ) -> Result<Option<Msg620>, NvStatus> {
         let deadline = now_us().saturating_add(timeout_us);
         let mut spun_us = 0u32;
-        while self.msgq_used(bar0) == 0 {
-            if spun_us < 2_000 {
+        let mut dma = QueueDma {
+            shm: self
+                .shm_dma
+                .as_mut()
+                .ok_or(NvStatus::INSUFFICIENT_RESOURCES)?,
+            layout: self.queues,
+        };
+        let mut port = Registers::messages(bar0, 0)?;
+        let mut subtype = 0;
+        let length = loop {
+            match receive_plaintext(
+                &mut self.messages,
+                &mut port,
+                &mut dma,
+                &mut self.scratch,
+                &mut subtype,
+            ) {
+                Ok(n) if matches!(subtype, NVDM_TYPE_RM_RPC | NVDM_TYPE_GMCAPI) => break n,
+                // 1401b2670 continues after an unhandled subtype. The page
+                // is already consumed, including on later decode failures.
+                Ok(_) => {
+                    if now_us() >= deadline {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(NO_MESSAGE) => {}
+                Err(status) => return Err(status),
+            }
+            if now_us() >= deadline {
+                return Ok(None);
+            }
+            if spun_us < 2000 {
                 unsafe { crate::nt::KeStallExecutionProcessor(5) };
                 spun_us += 5;
             } else {
-                if now_us() >= deadline {
-                    return Ok(None);
-                }
                 sleep_us(1000);
             }
-        }
-
-        let q = self.queues;
-        let cnt = q.count;
-        let base_r = self.msgq_read_ptr;
-        let first_slot = base_r % cnt;
-        let Some(shm) = self.shm_dma.as_ref() else {
-            return Err(NvStatus::INSUFFICIENT_RESOURCES);
         };
-        let shm_ptr = shm.as_ptr();
-
-        // Copy first page to inspect MCTP frame length.
-        let first_off = q.msgq_entry(first_slot) as usize;
-        let mut i = 0usize;
-        while i < MSG_PAGE_BYTES {
-            self.scratch[i] = unsafe { ptr::read_volatile(shm_ptr.add(first_off + i)) };
-            i += 1;
-        }
-
-        let mctp_sz = u32::from_le_bytes([
-            self.scratch[4],
-            self.scratch[5],
-            self.scratch[6],
-            self.scratch[7],
-        ]) as usize;
-        let pages = mctp_sz
-            .max(MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES)
-            .div_ceil(MSG_PAGE_BYTES) as u32;
-        if pages == 0 || (pages as usize) * MSG_PAGE_BYTES > SCRATCH_BYTES {
-            klog::record(
-                b"GspBadMsg",
-                u64::from(base_r),
-                mctp_sz as u64,
-                u64::from(u32::from_le_bytes([
-                    self.scratch[0],
-                    self.scratch[1],
-                    self.scratch[2],
-                    self.scratch[3],
-                ])),
-                u64::from(pages),
-            );
-            return Err(NvStatus::INVALID_DATA);
-        }
-
-        // Wait until all pages of a multi-page message are published.
-        let page_deadline = now_us().saturating_add(1_000_000);
-        while self.msgq_used(bar0) < pages {
-            if now_us() >= page_deadline {
-                return Err(NvStatus::TIMEOUT);
-            }
-            sleep_us(500);
-        }
-
-        for p in 1..pages {
-            let slot = base_r.wrapping_add(p) % cnt;
-            let src_off = q.msgq_entry(slot) as usize;
-            let dst_off = (p as usize) * MSG_PAGE_BYTES;
-            let mut j = 0usize;
-            while j < MSG_PAGE_BYTES {
-                self.scratch[dst_off + j] = unsafe { ptr::read_volatile(shm_ptr.add(src_off + j)) };
-                j += 1;
-            }
-        }
-
-        let total_bytes = (pages as usize) * MSG_PAGE_BYTES;
-        let msg = match unpack_raw_620(&self.scratch[..total_bytes], false) {
+        let msg = match unpack_raw_620(&self.scratch[..length], false) {
             Ok((NVDM_TYPE_RM_RPC, body)) => match RpcHeader::decode(body) {
                 Ok(rpc) => {
                     let plen = (rpc.length as usize)
                         .saturating_sub(RPC_HEADER_BYTES)
                         .min(body.len().saturating_sub(RPC_HEADER_BYTES));
+                    // All consumers, including intervening events received
+                    // while waiting for synchronous RM replies, pass here.
+                    // 1401b1500 / 1401b1557. These older event IDs
+                    // fall through diagnostics in both dispatch modes.
+                    if matches!(
+                        rpc.function,
+                        event::GSP_INIT_DONE | event::GSP_RUN_CPU_SEQUENCER
+                    ) {
+                        klog::record(
+                            b"GspEvent",
+                            u64::from(rpc.function),
+                            u64::from(rpc.sequence),
+                            u64::from(rpc.rpc_result),
+                            0,
+                        );
+                    }
+                    match RecoveryEvent::decode(&rpc, body) {
+                        Ok(Some(fault)) => {
+                            klog::record(
+                                b"GspRc",
+                                u64::from(fault.engine),
+                                u64::from(fault.channel),
+                                u64::from(fault.exception),
+                                u64::from(rpc.sequence),
+                            );
+                            if fault.exception == 31 {
+                                klog::record(
+                                    b"GspFlt",
+                                    fault.address,
+                                    fault.address >> 32,
+                                    u64::from(fault.fault_type),
+                                    u64::from(fault.channel),
+                                );
+                            }
+                        }
+                        Err(_) => klog::record(
+                            b"GspRcBad",
+                            u64::from(rpc.sequence),
+                            u64::from(rpc.length),
+                            body.len() as u64,
+                            0,
+                        ),
+                        Ok(None) if rpc.function == event::MMU_FAULT_QUEUED => {
+                            klog::record(b"GspMmu", u64::from(rpc.sequence), plen as u64, 0, 0)
+                        }
+                        Ok(None) => {}
+                    }
                     Msg620::Rpc(rpc, plen)
                 }
                 Err(_) => {
@@ -489,46 +527,8 @@ impl GspRuntimeSession {
                     return Err(NvStatus::INVALID_DATA);
                 }
             },
-            Ok((other_nvdm, body)) => {
-                klog::record(b"GspNvdmUk", u64::from(other_nvdm), body.len() as u64, 0, 0);
-                return Err(NvStatus::INVALID_DATA);
-            }
-            Err(_) => {
-                let d = |o: usize| {
-                    u32::from_le_bytes([
-                        self.scratch[o],
-                        self.scratch[o + 1],
-                        self.scratch[o + 2],
-                        self.scratch[o + 3],
-                    ])
-                };
-                klog::record(
-                    b"GspUnpErr",
-                    u64::from(d(0)),
-                    u64::from(d(4)),
-                    u64::from(d(8)),
-                    u64::from(d(12)),
-                );
-                klog::record(
-                    b"GspUnpE2",
-                    u64::from(d(16)),
-                    u64::from(d(24)),
-                    u64::from(d(28)),
-                    u64::from(d(32)),
-                );
-                // Advance past corrupted or already-SEEN slot so the msgq never wedges permanently.
-                self.shm_wr32(first_off as u64, MCTP_MAGIC_SEEN);
-                self.msgq_read_ptr = base_r.wrapping_add(pages.max(1));
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                bar0.write32(NV_PGSP_MSGQ_TAIL_0, self.msgq_read_ptr);
-                return Err(NvStatus::INVALID_DATA);
-            }
+            _ => return Err(NvStatus::INVALID_DATA),
         };
-        // Mark consumed msgq entry with "SEEN" (`621.01` `0x140647e8d`) before advancing BAR0 tail.
-        self.shm_wr32(first_off as u64, MCTP_MAGIC_SEEN);
-        self.msgq_read_ptr = base_r.wrapping_add(pages);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        bar0.write32(NV_PGSP_MSGQ_TAIL_0, self.msgq_read_ptr);
         Ok(Some(msg))
     }
 
@@ -687,6 +687,11 @@ impl GspRuntimeSession {
             self.release_dma();
             return;
         }
+        // A failed start or earlier Stop may already have unmapped
+        // BAR0. The fallback all-ones read is not a removal observation.
+        if !bar0.contains32(0) {
+            return;
+        }
         if bar0.read32(0) == u32::MAX {
             self.ready = false;
             self.fsp_sent = false;
@@ -698,35 +703,18 @@ impl GspRuntimeSession {
             // R620 (`621.01` `0x1401ba4eb`): `GMCAPI_CMD_GSP_UNLOAD (0x0001_0004)` with 8-byte
             // `0u64` flags payload cleanly shuts down GSP-RM, tears down WPR2, and halts RISC-V.
             zero_bytes(&mut self.wire_buf[..8]);
-            let _ = self.push_wire_gmcapi(Some(bar0), gmcapi_cmd::GSP_UNLOAD, 8, 0);
+            let unloading = self.push_wire_gmcapi(Some(bar0), gmcapi_cmd::GSP_UNLOAD, 8, 0);
             let dl = now_us().saturating_add(5_000_000);
             while now_us() < dl {
-                // Pump any unload-time CPU sequencer (`0x1002`), NOCAT, or `GSP_UNLOAD` reply.
-                if let Ok(Some(msg)) = self.recv_msg_620(bar0, 5_000) {
-                    match msg {
-                        Msg620::Rpc(rpc, plen) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
-                            let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                            let mut seq_host = LiveSequencerHost {
-                                bar0,
-                                saved: [0; REG_SAVE_AREA_LEN],
-                            };
-                            let _ = gsp_sequencer::execute_rpc_sequencer(
-                                &mut seq_host,
-                                &self.scratch[pstart..pstart + plen],
-                            );
-                        }
-                        Msg620::GmcApi(hdr, _)
-                            if hdr.is_response() && hdr.command_id() == gmcapi_cmd::GSP_UNLOAD =>
-                        {
-                            klog::record(
-                                b"GspUnlRx",
-                                u64::from(hdr.command),
-                                u64::from(hdr.param),
-                                hdr.sequence,
-                                0,
-                            );
-                        }
-                        _ => {}
+                if let Ok(Some(Msg620::GmcApi(hdr, _))) = self.recv_msg_620(bar0, 5000) {
+                    if hdr.command_id() == gmcapi_cmd::GSP_UNLOAD && unloading == Ok(hdr.sequence) {
+                        klog::record(
+                            b"GspUnlRx",
+                            u64::from(hdr.command),
+                            u64::from(hdr.param),
+                            hdr.sequence,
+                            0,
+                        );
                     }
                 }
                 let cpuctl = bar0.read32(NV_PGSP_RISCV_CPUCTL);
@@ -766,7 +754,7 @@ impl GspRuntimeSession {
     }
 
     /// Releases the temporary `ucodes_ga10x.bin` Radix3 DMA buffers (freed right after
-    /// `EVENT_GSP_INIT_DONE` matching `621.01` `0x1401b9e39`, or on full session teardown).
+    /// configuration binding at 1401b9e39, or on full session teardown).
     #[inline(never)]
     fn release_ucodes_dma(&mut self) {
         let mut i = 0usize;
@@ -783,14 +771,26 @@ impl GspRuntimeSession {
         }
     }
 
-    /// Releases all coherent DMA buffers owned by this session.
+    /// Drop incomplete host staging only while the device cannot own it.
+    /// A failed StartDevice can be followed by another StartDevice without
+    /// intervening RemoveDevice.
+    pub(crate) fn release_inactive(&mut self) {
+        if !self.fsp_sent && !self.ready {
+            self.release_dma();
+        }
+    }
+
     #[inline(never)]
-    pub fn release_dma(&mut self) {
+    fn release_dma(&mut self) {
         self.ready = false;
         self.fsp_sent = false;
         self.phase = BootPhase::Reset;
-        self.cmdq_write_ptr = 0;
-        self.msgq_read_ptr = 0;
+        self.static_info = GspStaticConfigInfo::default();
+        self.internal_subdevice = 0;
+        self.r620_engines = None;
+        self.config.clear();
+        self.commands = CommandQueue::new(0);
+        self.messages = MessageCursor::new(0);
         self.release_ucodes_dma();
         let mut i = 0usize;
         while i < MAX_IMAGE_RUNS {
@@ -885,20 +885,22 @@ impl GspRuntimeSession {
 
     /// Live `GB202` (RTX 5090) FSP CoT -> WPR2 -> LibOS3 -> R620 MCTP -> GSP-RM bring-up.
     #[inline(never)]
-    pub unsafe fn try_start_live(
+    pub(crate) unsafe fn try_start_live(
         &mut self,
         bar0: &mut MappedBar0,
         identity: ProbedIdentity,
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
-        pci_bus: u32,
+        board: &BootBoard,
     ) -> Result<(), NvStatus> {
+        if self.fsp_sent || self.ready {
+            return Err(NvStatus::STATE_IN_USE);
+        }
         self.release_dma();
 
         // Pre-flight WPR2 guard (`kgspIsWpr2Up_GH100`, `621.01` `0x140955850`): if WPR2 is
         // already locked from an abnormal prior shutdown, FSP will refuse a second CoT.
-        let usable_fb_mb = bar0.read32(NV_USABLE_FB_SIZE_IN_MB);
         if identity.gsp_firmware.is_none() || identity.arch_family != ArchFamily::Blackwell2 {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -949,6 +951,12 @@ impl GspRuntimeSession {
         .map_err(|_| NvStatus::INVALID_DATA)?;
         let (bl_img, bl_code_off, bl_data_off, bl_manifest_off) =
             parse_riscv_bootloader(bl_buf.as_slice()).map_err(|_| NvStatus::INVALID_DATA)?;
+        let loader = wpr::Bootloader {
+            bytes: u32::try_from(bl_img.len()).map_err(|_| NvStatus::INVALID_DATA)?,
+            code: bl_code_off,
+            data: bl_data_off,
+            manifest: bl_manifest_off,
+        };
         let fmc = fsp::parse_fmc(fmc_buf.as_slice()).map_err(|_| NvStatus::INVALID_DATA)?;
 
         klog::record(
@@ -1045,56 +1053,54 @@ impl GspRuntimeSession {
         };
 
         // 5b. Stage optional R620 `ucodes_ga10x.bin` (~53.5 MiB) into 1 MiB coherent runs + Radix3
-        // (`RMARGS + 0x98/+0xa0`, matching `621.01` `0x1401b1335`, freed right after `GSP_INIT_DONE`).
+        // (`RMARGS + 0x98/+0xa0`, matching `621.01` `0x1401b1335`, released after successful binding).
         let (ucodes_radix3_addr, ucodes_size) = self.stage_ucodes_radix3();
 
-        let real_fb_size = if usable_fb_mb != 0 && usable_fb_mb != u32::MAX {
-            u64::from(usable_fb_mb) << 20
-        } else {
-            bar1_info.size.max(0x1_0000_0000)
-        };
+        let mut policy = wpr::WprConfig::default();
         let (wpr_meta_addr, libos_pa) = self.stage_libos_and_wpr_meta(
             img.fw_image.len() as u64,
             radix3_addr,
             bl_dma_addr,
-            bl_alloc_len as u64,
-            bl_code_off,
-            bl_data_off,
-            bl_manifest_off,
+            loader,
             sig_addr,
             sig_len,
-            real_fb_size,
+            bar0,
+            &mut policy,
             ucodes_radix3_addr,
             ucodes_size,
         )?;
 
-        // 8. Stage GSP-FMC image + `GSP_FMC_BOOT_PARAMS` (`88` B) into coherent DMA.
+        // 8. Stage GSP-FMC image + `GSP_FMC_BOOT_PARAMS` (256 B) into coherent DMA.
         let fmc_alloc_len = align_up(fmc.image.len() as u64, GSP_PAGE) as usize;
         self.fmc_dma =
             unsafe { DmaAllocation::alloc_coherent(fmc_alloc_len, DEFAULT_DMA_MAX_PHYS) };
         self.fmc_args_dma =
             unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) };
-        let (Some(fmc_addr), Some(fmc_args_addr)) = (
-            self.fmc_dma.as_mut().map(|d| {
-                unsafe { copy_to_dma(d.as_mut_ptr(), fmc.image) };
-                d.phys_addr()
-            }),
-            self.fmc_args_dma.as_mut().and_then(|d| {
-                let phys = d.phys_addr();
-                let b = unsafe { d.as_bytes_mut() };
-                fsp::write_fmc_args_r620(b, wpr_meta_addr, libos_pa)
-                    .ok()
-                    .map(|()| phys)
-            }),
-        ) else {
+        let (Some(image), Some(args)) = (self.fmc_dma.as_mut(), self.fmc_args_dma.as_mut()) else {
             self.release_dma();
             return Err(NvStatus::INSUFFICIENT_RESOURCES);
         };
+        let fmc_addr = image.phys_addr();
+        let fmc_args_addr = args.phys_addr();
+        // SAFETY: newly allocated, still private to the startup thread.
+        unsafe { copy_to_dma(image.as_mut_ptr(), fmc.image) };
+        // This is the fresh A00/A88 path. The session has no optional
+        // FMC providers yet. Preserve the writer's status on rejection.
+        if let Err(status) = FmcPolicy::default().write(
+            true,
+            Some(unsafe { args.as_bytes_mut() }),
+            FmcDescriptors::ordinary(wpr_meta_addr, libos_pa),
+            core::convert::identity,
+            None::<fn() -> u64>,
+        ) {
+            self.release_dma();
+            return Err(status);
+        }
 
         // 9. Pre-queue R620 `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) into `shm` `cmdq`.
-        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, pci_bus)?;
+        self.queue_boot_sysinfo_and_registry(bar0, bar0_info, bar1_info, bar2_info, board)?;
 
-        // 10-14. Execute FSP CoT -> GSP release -> BCR done -> GSP_INIT_DONE -> STATIC_INFO -> POST_OBJGPU.
+        // Start the GSP and bind the R620 GMCAPI initialization response.
         let res = self.execute_fsp_and_gsp_handshake(bar0, &fmc, fmc_addr, fmc_args_addr);
         if res.is_err() && self.fsp_sent {
             // Immediately attempt clean GSP-RM unload (`UNLOADING_GUEST_DRIVER`) so a partial
@@ -1161,13 +1167,11 @@ impl GspRuntimeSession {
         fw_image_len: u64,
         radix3_addr: u64,
         bl_dma_addr: u64,
-        bl_alloc_len: u64,
-        bl_code_off: u32,
-        bl_data_off: u32,
-        bl_manifest_off: u32,
+        loader: wpr::Bootloader,
         sig_addr: u64,
         sig_len: u64,
-        real_fb_size: u64,
+        bar0: &MappedBar0,
+        policy: &mut wpr::WprConfig,
         ucodes_radix3_addr: u64,
         ucodes_size: u64,
     ) -> Result<(u64, u64), NvStatus> {
@@ -1196,7 +1200,9 @@ impl GspRuntimeSession {
         self.log_krnl_dma = unsafe {
             DmaAllocation::alloc_coherent(LIBOS_LOG_BYTES as usize, DEFAULT_DMA_MAX_PHYS)
         };
-        self.queues = Queues::new(GSP_QUEUE_BYTES);
+        self.queues = Queues::r620(R620QueueConfig::default());
+        self.commands = CommandQueue::new(self.queues.command_count);
+        self.messages = MessageCursor::new(self.queues.message_count);
         self.shm_dma = unsafe {
             DmaAllocation::alloc_coherent(self.queues.total_bytes() as usize, DEFAULT_DMA_MAX_PHYS)
         };
@@ -1266,24 +1272,33 @@ impl GspRuntimeSession {
         let log_krnl_pa = log_krnl.phys_addr();
         let shm_pa = shm.phys_addr();
         let rmargs_pa = rmargs.phys_addr();
-        let rmargs_shared_pa = rmargs_shared_page.phys_addr();
+
         let libos_pa = libos_args.phys_addr();
         let oom_pa = oom_report.phys_addr();
         let crash_pa = crash_report.phys_addr();
 
+        let buffers = RmBuffers {
+            shared_page: Some(Region {
+                source: rmargs_shared_page.phys_addr(),
+                bytes: GSP_PAGE,
+            }),
+            ucodes: self.ucodes_radix3_dma.as_ref().map(|_| Region {
+                source: ucodes_radix3_addr,
+                bytes: ucodes_size,
+            }),
+            ..Default::default()
+        };
         if self
             .queues
             .write_headers_r620(unsafe { shm.as_bytes_mut() }, shm_pa)
             .is_err()
-            || self
-                .queues
-                .write_rm_args_r620_ext(
+            || RmBoot::default()
+                .write(
                     unsafe { rmargs.as_bytes_mut() },
-                    shm_pa,
-                    rmargs_shared_pa,
-                    GSP_PAGE,
-                    ucodes_radix3_addr,
-                    ucodes_size,
+                    &RmQueues::new(&self.queues, shm_pa),
+                    &buffers,
+                    || None,
+                    core::convert::identity,
                 )
                 .is_err()
         {
@@ -1312,38 +1327,25 @@ impl GspRuntimeSession {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
 
-        // 7. Build & stage `GspFwWprMeta` (256 B) for GB202 (`init_wpr_meta_gh100`),
-        // matching live-captured `621.01` RTX 5090 GSP-RM values (`nonWprHeap = 0x01350000`,
-        // `gspFwHeap = 0x03200000`, `pmuReserved = 0x00900000`, `WPR2_LO = 0x07f11200`).
-        let _ = real_fb_size;
-        let wpr_heap_size: u64 = GB20X_WPR_HEAP_SIZE;
-        let non_wpr_heap_size: u64 = GB20X_NON_WPR_HEAP_SIZE;
-        klog::record(
-            b"GspBlOff",
-            u64::from(bl_code_off),
-            u64::from(bl_data_off),
-            u64::from(bl_manifest_off),
-            bl_alloc_len,
-        );
-        let wpr_meta = init_wpr_meta_gh100(&Gh100WprInputs {
-            pmu_reserved_size: GB20X_PMU_RESERVED as u32,
-            sysmem_addr_of_radix3_elf: radix3_addr,
-            size_of_radix3_elf: fw_image_len,
-            sysmem_addr_of_bootloader: bl_dma_addr,
-            size_of_bootloader: bl_alloc_len,
-            bootloader_code_offset: u64::from(bl_code_off),
-            bootloader_data_offset: u64::from(bl_data_off),
-            bootloader_manifest_offset: u64::from(bl_manifest_off),
-            sysmem_addr_of_signature: sig_addr,
-            size_of_signature: sig_len,
-            non_wpr_heap_size,
-            gsp_fw_heap_size: wpr_heap_size,
-            frts_size: u64::from(FRTS_BYTES),
-            vf_partition_count: 0,
-            sysmem_addr_of_crash_report: crash_pa,
-            size_of_crash_report: GSP_PAGE as u32,
-            sriov_enabled: false,
-        });
+        // S+7E8, 140957F20. Publish the image length, not the page
+        // allocation size. Query usable framebuffer only on demand.
+        let mut wpr_meta = GspFwWprMeta::zeroed();
+        if let Err(status) = policy.populate(
+            &mut wpr_meta,
+            true,
+            Some(loader),
+            fw_image_len,
+            &mut wpr::MappedSources {
+                bootloader: bl_dma_addr,
+                radix3: radix3_addr,
+                signature: Some((sig_addr, sig_len)),
+                framebuffer_bytes: || u64::from(bar0.read32(wpr::USABLE_FB_MIB)) << 20,
+                crash_report: Some((crash_pa, GSP_PAGE as u32)),
+            },
+        ) {
+            self.release_dma();
+            return Err(status);
+        }
         self.wpr_meta_dma =
             unsafe { DmaAllocation::alloc_coherent(GSP_PAGE as usize, DEFAULT_DMA_MAX_PHYS) };
         let Some(wpr_meta_addr) = self.wpr_meta_dma.as_mut().and_then(|d| {
@@ -1364,7 +1366,7 @@ impl GspRuntimeSession {
         bar0_info: PciResourceBar,
         bar1_info: PciResourceBar,
         bar2_info: PciResourceBar,
-        pci_bus: u32,
+        board: &BootBoard,
     ) -> Result<(), NvStatus> {
         // Probe BAR0 PCI config mirror (`NV_EP_PCFGM_BASE`): Hopper/Blackwell (`GB202`) uses
         // `0x0009_2000` (`621.01` `0x1409b5880`); legacy pre-Hopper uses `0x0008_8000` (`0x140616780`).
@@ -1388,12 +1390,13 @@ impl GspRuntimeSession {
             u64::from(pci_cfg_base),
         );
         self.rpc_seq = 0;
+        self.interfaces.bind(R620Interfaces::INITIAL);
         let sys_info = GspSystemInfo {
             gpu_phys_addr: bar0_info.physical_address,
             gpu_phys_fb_addr: bar1_info.physical_address,
             gpu_phys_inst_addr: bar2_info.physical_address,
             gpu_phys_io_addr: 0,
-            nv_domain_bus_device_func: u64::from((pci_bus & 0xff) << 8),
+            nv_domain_bus_device_func: board.location,
             max_user_va: 0x0000_7fff_ffff_0000,
             // Linux nvdriver PR #776: GB202..GB207 uses (0x92000, 0x1000); keep Rubin (arch 0x1c) at (0, 0).
             pci_config_mirror_base: if ((bar0.read32(0) >> 24) & 0x1f) == 0x1c {
@@ -1406,14 +1409,14 @@ impl GspRuntimeSession {
             } else {
                 0x1000
             },
-            pci_vendor_device_id: (0x2b85 << 16) | 0x10de,
-            pci_sub_id: (0x1761 << 16) | 0x19da,
-            pci_rev_id: 0xa1,
+            pci_vendor_device_id: board.identity[0],
+            pci_sub_id: board.identity[1],
+            pci_rev_id: board.identity[2],
             cl_pdb_properties: 1,
             behind_bridge: true,
             flr_supported: true,
             bar0_64b: true,
-            is_passthru: true,
+            is_passthru: board.passthrough,
             link_cap: 0,
             host_page_size: 0x1000,
         };
@@ -1421,9 +1424,10 @@ impl GspRuntimeSession {
         // (`0x26`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`, `max_response_size = 0xc000`) carrying
         // the 64-bit TLV stream built at `0x1401adba0`.
         let tlv_len = sys_info
-            .encode_r620_gsp_init_tlv(&mut self.wire_buf)
+            .encode_r620_gsp_init_tlv(board.platform, &mut self.wire_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        self.push_wire_gmcapi(None, gmcapi_cmd::GSP_INIT, tlv_len, 0xc000)?;
+        self.init_sequence =
+            self.push_wire_gmcapi(None, gmcapi_cmd::GSP_INIT, tlv_len, INIT_REPLY_CAPACITY)? as u32;
         self.phase = BootPhase::RegistrySent;
         Ok(())
     }
@@ -1672,106 +1676,97 @@ impl GspRuntimeSession {
             return Err(NvStatus::INVALID_DATA);
         }
 
-        // 12. Publish pre-staged `cmdq_write_ptr` (`GMCAPI_CMD_GSP_INIT`) to BAR0
+        // 12. Publish pre-staged command head (`GMCAPI_CMD_GSP_INIT`) to BAR0
         // `NV_PGSP_QUEUE_HEAD_0` (`0x110c00`) and wait up to 10s for the GMCAPI response
-        // (pumping any `EVENT_GSP_RUN_CPU_SEQUENCER (0x1002)` events along the way).
-        bar0.write32(NV_PGSP_MSGQ_TAIL_0, self.msgq_read_ptr);
-        bar0.write32(NV_PGSP_QUEUE_HEAD_0, self.cmdq_write_ptr);
-        let dl_init = now_us().saturating_add(10_000_000);
-        let mut init_done = false;
-        let mut nocat_count: u64 = 0;
-        let mut gmc_resp_len: usize = 0;
-        while now_us() < dl_init {
-            let left = dl_init.saturating_sub(now_us());
+        // from this command, independently of unsolicited events.
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        bar0.write32(NV_PGSP_MSGQ_TAIL_0, self.messages.position());
+        bar0.write32(NV_PGSP_QUEUE_HEAD_0, self.commands.cursor().position());
+        // Keep a bounded host deadline until the per-GPU timer provider
+        // is available. The completion condition is independent of timing.
+        self.wait_for_init(bar0, self.init_sequence, 10_000_000)
+    }
+
+    /// R620 1401b2670 and 14012732e. Event 1001h cannot acknowledge a
+    /// GMCAPI request. The sequence in the response is a full QWORD.
+    #[inline(never)]
+    fn wait_for_init(
+        &mut self,
+        bar0: &mut MappedBar0,
+        expected: u32,
+        timeout_us: u64,
+    ) -> Result<(), NvStatus> {
+        self.ready = false;
+        let deadline = now_us().saturating_add(timeout_us);
+        let mut nocat = 0u64;
+        loop {
+            let left = deadline.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(250_000))? {
-                None => {}
-                Some(Msg620::Rpc(rpc, plen)) => {
-                    if rpc.function == event::GSP_POST_NOCAT_RECORD {
-                        nocat_count = nocat_count.saturating_add(1);
-                        continue;
-                    }
-                    if rpc.function == event::GSP_RUN_CPU_SEQUENCER {
-                        let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                        let mut seq_host = LiveSequencerHost {
-                            bar0,
-                            saved: [0; REG_SAVE_AREA_LEN],
-                        };
-                        let seq_res = gsp_sequencer::execute_rpc_sequencer(
-                            &mut seq_host,
-                            &self.scratch[pstart..pstart + plen],
-                        );
-                        klog::record(
-                            b"GspSeqDn",
-                            seq_res.as_ref().copied().unwrap_or(0) as u64,
-                            seq_res.err().map_or(0, |e| u64::from(e.0)),
-                            0,
-                            0,
-                        );
-                    } else if rpc.function == event::GSP_INIT_DONE {
-                        if rpc.rpc_result != 0 {
-                            self.log_hw_state(b"GspInitEr", bar0);
-                            return Err(NvStatus(rpc.rpc_result));
-                        }
-                        self.release_ucodes_dma();
-                        self.phase = BootPhase::InitDoneReceived;
-                        init_done = true;
-                        break;
-                    }
+                Some(Msg620::Rpc(h, _)) if h.function == event::GSP_POST_NOCAT_RECORD => {
+                    nocat = nocat.saturating_add(1);
                 }
-                Some(Msg620::GmcApi(hdr, plen)) => {
+                Some(Msg620::GmcApi(h, available)) => {
                     klog::record(
                         b"GspGmcRx",
-                        u64::from(hdr.command),
-                        u64::from(hdr.param),
-                        plen as u64,
-                        nocat_count,
+                        u64::from(h.command),
+                        u64::from(h.param),
+                        available as u64,
+                        nocat,
                     );
-                    if hdr.is_response() && hdr.command_id() == gmcapi_cmd::GSP_INIT {
-                        if hdr.param != 0 {
+                    if h.command_id() == gmcapi_cmd::GSP_INIT && h.sequence == u64::from(expected) {
+                        if !h.is_response() {
+                            klog::record(b"GspNoRsp", u64::from(h.command), h.sequence, 0, 0);
+                        }
+                        if h.size > INIT_REPLY_CAPACITY {
+                            return Err(NvStatus(0x9e));
+                        }
+                        if h.param != 0 {
                             self.log_hw_state(b"GspGmcEr", bar0);
-                            return Err(NvStatus(hdr.param));
+                            return Err(NvStatus(h.param));
                         }
-                        gmc_resp_len = plen;
-                        let pstart = MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES;
-                        if pstart + plen <= self.scratch.len() {
-                            if let Ok(info) = GspStaticConfigInfo::decode_r620_gsp_init_tlv(
-                                &self.scratch[pstart..pstart + plen],
-                            ) {
-                                self.static_info = info;
-                            }
+                        // Never consume a prefix clamped by the outer MCTP
+                        // length, nor use bytes left over from the request.
+                        if available != h.size as usize {
+                            return Err(NvStatus::INVALID_DATA);
                         }
-                        klog::record_u64x2(
-                            b"GspStat0",
-                            self.static_info.fb_length,
-                            self.static_info.bar1_pde_base,
-                        );
-                        klog::record_u64x2(
-                            b"GspStat1",
-                            self.static_info.bar2_pde_base,
-                            (u64::from(self.static_info.internal_client) << 32)
-                                | u64::from(self.static_info.internal_device),
-                        );
-                        self.release_ucodes_dma();
-                        self.phase = BootPhase::Ready;
-                        self.ready = true;
-                        init_done = true;
-                        break;
+                        return self.bind_init(available);
                     }
                 }
+                _ => {}
+            }
+            // 1401b9687 tests completion before consuming expiry.
+            if now_us() >= deadline {
+                self.log_hw_state(b"GspInitTo", bar0);
+                return Err(NvStatus::TIMEOUT);
             }
         }
-        let _ = gmc_resp_len;
-        if !init_done {
-            self.log_hw_state(b"GspInitTo", bar0);
-            return Err(NvStatus::TIMEOUT);
-        }
+    }
 
-        // Under R620 (`621.01` `0x1401b9dad..0x1401b9e14`), `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`)
-        // returns `GspStaticConfigInfo` directly as its TLV response and transitions GSP-RM to
-        // ready without legacy R580 `GET_GSP_STATIC_INFO (0x41)` / `GSP_INIT_POST_OBJGPU (0x4a)`.
+    /// 1401b9dad..1401b9e51. External effects apply in stream order and
+    /// survive a later bad record. Publish the projection only on success.
+    #[inline(never)]
+    fn bind_init(&mut self, len: usize) -> Result<(), NvStatus> {
+        let start = MSG_ELEM_HDR_620_NO_ENC + GMCAPI_HEADER_BYTES;
+        let bytes = self
+            .scratch
+            .get(start..start + len)
+            .ok_or(NvStatus::INVALID_DATA)?;
+        self.config
+            .decode(bytes, |action| match action {
+                InitEffect::Provider210(version) => self.interfaces.bind(version),
+                InitEffect::Owner1050(bytes) => self.sizing_unit = bytes,
+            })
+            .map_err(|err| match err {
+                RpcError::BadLength => NvStatus(0x5b),
+                RpcError::BadVersion => NvStatus(0x24),
+                RpcError::InvalidArgument => NvStatus::INVALID_ARGUMENT,
+                _ => NvStatus::INVALID_DATA,
+            })?;
+        self.static_info = self.config.info();
+        self.internal_subdevice = self.static_info.internal_subdevice;
         self.phase = BootPhase::Ready;
         self.ready = true;
-        self.internal_subdevice = self.static_info.internal_subdevice;
+        self.release_ucodes_dma();
         klog::record(
             b"GspReady",
             self.static_info.fb_length,
@@ -1782,48 +1777,45 @@ impl GspRuntimeSession {
         Ok(())
     }
 
-    /// Helper that encodes `self.wire_buf[..len]` as one or more R620 `NVDM_TYPE_RM_RPC` (`0x25`)
-    /// frames (using `CONTINUATION_RECORD` `0x47` when `len > 60 KiB`) and enqueues them onto `cmdq`.
+    /// 1402e3ed0. The plaintext provider sets C=10000h-18h in
+    /// 1401b53a5. Each RPC, including every continuation, uses 20h
+    /// bytes of C before the body. Zero-length requests still send once.
     #[inline(never)]
     fn push_wire_rpc(
         &mut self,
-        bar0: Option<&mut MappedBar0>,
+        mut bar0: Option<&mut MappedBar0>,
         function: u32,
         len: usize,
     ) -> Result<u32, NvStatus> {
-        const MAX_CHUNK: usize = 60 * 1024;
-        let start_seq = self.rpc_seq;
-        let first_take = len.min(MAX_CHUNK);
-        let first_seq = self.rpc_seq;
-        let first_hdr = RpcHeader::request(function, first_take as u32, first_seq, 0);
-        let (total, pages) = pack_rpc_chunk_620(
-            &mut self.scratch,
-            NVDM_TYPE_RM_RPC,
-            &first_hdr,
-            &self.wire_buf[..first_take],
-        )
-        .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let mut bar0_opt = bar0;
-        self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), total, pages)?;
-        self.rpc_seq = self.rpc_seq.wrapping_add(1);
-
-        let mut off = first_take;
-        while off < len {
-            let take = (len - off).min(MAX_CHUNK);
-            let cseq = self.rpc_seq;
-            let chdr = RpcHeader::request(func::CONTINUATION_RECORD, take as u32, cseq, 0);
-            let (ctotal, cpages) = pack_rpc_chunk_620(
+        use nv_win_core::gpu::gsp_rpc::{send_status, RPC_MAX_LENGTH_620};
+        if len > self.wire_buf.len() {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let mut off = 0;
+        let first = self.rpc_seq;
+        loop {
+            let n = (len - off).min(RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES);
+            let op = if off == 0 {
+                function
+            } else {
+                func::CONTINUATION_RECORD
+            };
+            let header = RpcHeader::request(op, n as u32, self.rpc_seq, 0);
+            let (total, pages) = pack_rpc_chunk_620(
                 &mut self.scratch,
                 NVDM_TYPE_RM_RPC,
-                &chdr,
-                &self.wire_buf[off..off + take],
+                &header,
+                &self.wire_buf[off..off + n],
             )
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-            self.enqueue_scratch_cmdq(bar0_opt.as_deref_mut(), ctotal, cpages)?;
             self.rpc_seq = self.rpc_seq.wrapping_add(1);
-            off += take;
+            self.enqueue_scratch_cmdq(bar0.as_deref_mut(), total, pages)
+                .map_err(send_status)?;
+            off += n;
+            if off == len {
+                return Ok(first);
+            }
         }
-        Ok(start_seq)
     }
 
     /// Helper that encodes `self.wire_buf[..len]` as an R620 `NVDM_TYPE_GMCAPI` (`0x26`) command
@@ -1872,17 +1864,6 @@ impl GspRuntimeSession {
                     }
                     return Ok(NvStatus(rpc.rpc_result));
                 }
-                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    let mut seq_host = LiveSequencerHost {
-                        bar0,
-                        saved: [0; REG_SAVE_AREA_LEN],
-                    };
-                    let _ = gsp_sequencer::execute_rpc_sequencer(
-                        &mut seq_host,
-                        &self.scratch[pstart..pstart + plen],
-                    );
-                }
                 _ => {}
             }
         }
@@ -1909,100 +1890,58 @@ impl GspRuntimeSession {
         if total > self.wire_buf.len() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let req_hdr = RmControlHeader {
-            client,
-            object,
-            cmd,
-            status: 0,
-            params_size: params.len() as u32,
-        };
-        let encoded_len = {
-            let mut hdr_bytes = [0u8; RM_CONTROL_HEADER_BYTES];
-            hdr_bytes[0x00..0x04].copy_from_slice(&req_hdr.client.to_le_bytes());
-            hdr_bytes[0x04..0x08].copy_from_slice(&req_hdr.object.to_le_bytes());
-            hdr_bytes[0x08..0x0c].copy_from_slice(&req_hdr.cmd.to_le_bytes());
-            hdr_bytes[0x0c..0x10].copy_from_slice(&0u32.to_le_bytes());
-            hdr_bytes[0x10..0x14].copy_from_slice(&req_hdr.params_size.to_le_bytes());
-            self.wire_buf[..RM_CONTROL_HEADER_BYTES].copy_from_slice(&hdr_bytes);
-            self.wire_buf[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
-            total
-        };
+        let req_hdr = RmControlHeader::request(client, object, cmd, params.len() as u32, 0);
+        let encoded_len = req_hdr
+            .encode(params, &mut self.wire_buf)
+            .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let seq = self.push_wire_rpc(Some(bar0), func::GSP_RM_CONTROL, encoded_len)?;
         let dl = now_us().saturating_add(500_000);
-        let mut got_primary = false;
-        let mut expected_total = 0usize;
-        let mut received = 0usize;
+        use nv_win_core::gpu::gsp_rpc::{rpc_status, ContinuationAssembler, RPC_MAX_LENGTH_620};
+        let fragmented = total > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES;
+        let mut parts = ContinuationAssembler::new(func::GSP_RM_CONTROL, seq, total);
         while now_us() < dl {
             let left = dl.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(25_000))? {
-                None => {}
-                Some(Msg620::Rpc(rpc, plen))
-                    if !got_primary
-                        && rpc.function == func::GSP_RM_CONTROL
-                        && rpc.sequence == seq =>
-                {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    if rpc.rpc_result != 0 {
-                        return Ok(NvStatus(rpc.rpc_result));
-                    }
-                    if plen < RM_CONTROL_HEADER_BYTES || pstart + plen > self.scratch.len() {
-                        return Err(NvStatus::INVALID_DATA);
-                    }
-                    let rep_psize = u32::from_le_bytes(
-                        self.scratch[pstart + 0x10..pstart + 0x14]
-                            .try_into()
-                            .unwrap(),
-                    ) as usize;
-                    expected_total = RM_CONTROL_HEADER_BYTES
-                        .checked_add(rep_psize)
+                Some(Msg620::Rpc(rpc, plen)) if parts.matches(&rpc) => {
+                    let start = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
+                    let data = self
+                        .scratch
+                        .get(start..start + plen)
                         .ok_or(NvStatus::INVALID_DATA)?;
-                    if expected_total > self.wire_buf.len() {
-                        return Err(NvStatus::INVALID_DATA);
+                    if !fragmented {
+                        let status = rpc_status(rpc.rpc_result, false);
+                        // A smaller returned length field cannot shrink a
+                        // flat caller buffer. Physically short replies are
+                        // never permission to read past received storage.
+                        return RmControlHeader::finish_flat(status, data, params)
+                            .map_err(|_| NvStatus::INVALID_DATA);
                     }
-                    let take = plen.min(expected_total);
-                    self.wire_buf[..take].copy_from_slice(&self.scratch[pstart..pstart + take]);
-                    received = take;
-                    got_primary = true;
-                    if received >= expected_total {
-                        let (rep_hdr, rep_params) =
-                            RmControlHeader::decode(&self.wire_buf[..received])
-                                .map_err(|_| NvStatus::INVALID_DATA)?;
-                        let copy_len = rep_params.len().min(params.len());
-                        params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
-                        return Ok(NvStatus(rep_hdr.status));
+                    // 1402e41ad. This primary ends the entire exchange.
+                    if rpc.function == func::GSP_RM_CONTROL
+                        && rpc.length == RPC_HEADER_BYTES as u32
+                        && rpc.rpc_result == 0x51
+                    {
+                        return Ok(NvStatus(0x51));
                     }
-                }
-                Some(Msg620::Rpc(rpc, plen))
-                    if got_primary && rpc.function == func::CONTINUATION_RECORD =>
-                {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    if pstart + plen > self.scratch.len() {
-                        return Err(NvStatus::INVALID_DATA);
+                    if rpc.length as usize > RPC_MAX_LENGTH_620
+                        || rpc.length as usize != plen + RPC_HEADER_BYTES
+                    {
+                        return Err(NvStatus(0x40));
                     }
-                    let rem = expected_total.saturating_sub(received);
-                    let take = plen.min(rem);
-                    self.wire_buf[received..received + take]
-                        .copy_from_slice(&self.scratch[pstart..pstart + take]);
-                    received += take;
-                    if received >= expected_total {
-                        let (rep_hdr, rep_params) =
-                            RmControlHeader::decode(&self.wire_buf[..received])
-                                .map_err(|_| NvStatus::INVALID_DATA)?;
-                        let copy_len = rep_params.len().min(params.len());
-                        params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
-                        return Ok(NvStatus(rep_hdr.status));
+                    if parts
+                        .push(&rpc, data, &mut self.wire_buf)
+                        .map_err(|_| NvStatus::INVALID_DATA)?
+                    {
+                        // The terminal transport result precedes any
+                        // inspection of the assembled RM return status.
+                        let status = parts.result();
+                        return RmControlHeader::finish_flat(
+                            status,
+                            &self.wire_buf[..parts.received_bytes()],
+                            params,
+                        )
+                        .map_err(|_| NvStatus::INVALID_DATA);
                     }
-                }
-                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    let mut seq_host = LiveSequencerHost {
-                        bar0,
-                        saved: [0; REG_SAVE_AREA_LEN],
-                    };
-                    let _ = gsp_sequencer::execute_rpc_sequencer(
-                        &mut seq_host,
-                        &self.scratch[pstart..pstart + plen],
-                    );
                 }
                 _ => {}
             }
@@ -2088,17 +2027,6 @@ impl GspRuntimeSession {
                     params[..copy_len].copy_from_slice(&rep_params[..copy_len]);
                     return Ok(NvStatus(rep_hdr.status));
                 }
-                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    let mut seq_host = LiveSequencerHost {
-                        bar0,
-                        saved: [0; REG_SAVE_AREA_LEN],
-                    };
-                    let _ = gsp_sequencer::execute_rpc_sequencer(
-                        &mut seq_host,
-                        &self.scratch[pstart..pstart + plen],
-                    );
-                }
                 _ => {}
             }
         }
@@ -2133,35 +2061,11 @@ impl GspRuntimeSession {
             let left = dl.saturating_sub(now_us());
             match self.recv_msg_620(bar0, left.min(25_000))? {
                 None => {}
-                Some(Msg620::Rpc(rpc, plen))
-                    if rpc.function == func::FREE && rpc.sequence == seq =>
-                {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    if rpc.rpc_result != 0 {
-                        return Ok(NvStatus(rpc.rpc_result));
-                    }
-                    if plen >= FREE_PAYLOAD_BYTES
-                        && pstart + FREE_PAYLOAD_BYTES <= self.scratch.len()
-                    {
-                        let st = u32::from_le_bytes(
-                            self.scratch[pstart + 0x0c..pstart + 0x10]
-                                .try_into()
-                                .unwrap(),
-                        );
-                        return Ok(NvStatus(st));
-                    }
-                    return Ok(NvStatus::OK);
-                }
-                Some(Msg620::Rpc(rpc, plen)) if rpc.function == event::GSP_RUN_CPU_SEQUENCER => {
-                    let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
-                    let mut seq_host = LiveSequencerHost {
-                        bar0,
-                        saved: [0; REG_SAVE_AREA_LEN],
-                    };
-                    let _ = gsp_sequencer::execute_rpc_sequencer(
-                        &mut seq_host,
-                        &self.scratch[pstart..pstart + plen],
-                    );
+                Some(Msg620::Rpc(rpc, _)) if rpc.function == func::FREE && rpc.sequence == seq => {
+                    // 1402fa1c2 and 1402fe2b4 preserve the common
+                    // synchronous result, including on a header-only
+                    // response. P+0c at 1402fe2cf is diagnostic only.
+                    return Ok(nv_win_core::gpu::gsp_rpc::rpc_status(rpc.rpc_result, false));
                 }
                 _ => {}
             }
@@ -2210,8 +2114,8 @@ impl GspRuntimeSession {
             return;
         }
         let mut n = 0u32;
-        while n < 128 && self.msgq_used(bar0) > 0 {
-            match self.recv_msg_620(bar0, 1_000) {
+        while n < 128 {
+            match self.recv_msg_620(bar0, 0) {
                 Ok(Some(Msg620::Rpc(rpc, plen))) => {
                     let pstart = MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES;
                     let rd = |off: usize| -> u32 {
@@ -2267,31 +2171,6 @@ impl GspRuntimeSession {
                     {
                         klog::record_str(b"GspErr", &self.scratch[pstart + 0x10..pstart + plen]);
                     }
-                    if rpc.function == event::RC_TRIGGERED
-                        || rpc.function == event::MMU_FAULT_QUEUED
-                    {
-                        klog::record(
-                            b"GspEvt2",
-                            u64::from(rd(12)),
-                            u64::from(rd(16)),
-                            u64::from(rd(20)),
-                            u64::from(rd(24)),
-                        );
-                        klog::record(
-                            b"GspFlt",
-                            u64::from(rd(28)),
-                            u64::from(rd(32)),
-                            u64::from(rd(36)),
-                            u64::from(rd(48)),
-                        );
-                        klog::record(
-                            b"GspFlt2",
-                            u64::from(rd(52)),
-                            u64::from(rd(56)),
-                            u64::from(rd(40)),
-                            u64::from(rd(44)),
-                        );
-                    }
                 }
                 Ok(Some(Msg620::GmcApi(hdr, plen))) => {
                     klog::record(
@@ -2342,7 +2221,7 @@ impl GspRuntimeSession {
                         let abi = identity.map_or(GspAbiVersion::R620, |id| id.gsp_abi);
                         let is_cpu_local = matches!(
                             ch.cmd,
-                            0x0080_0289 // unlock caps
+                            0x0080_0289 // Device role from host RM
                                 | 0x2080_0142 // CPU-side timer/OS info
                                 | 0x2080_0406 // TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
                         );
@@ -2356,34 +2235,15 @@ impl GspRuntimeSession {
                             let params = &mut payload[RmControlInlineHeader::SIZE..need];
                             match self.forward_rm_control_live(bar0, ch.cmd, params) {
                                 Ok(st) => {
-                                    // GSP-RM does not own the host OS GART/aperture size; patch
-                                    // `NV2080_CTRL_BUS_INFO_INDEX_GPU_GART_SIZE` (0x0d) when 0.
-                                    if ch.cmd == 0x2080_1823
-                                        && st == NvStatus::OK
-                                        && params.len() >= 12
-                                    {
-                                        let cnt =
-                                            u32::from_le_bytes(params[0..4].try_into().unwrap())
-                                                as usize;
-                                        let max_items = (params.len() - 4) / 8;
-                                        for i in 0..cnt.min(max_items) {
-                                            let base = 4 + i * 8;
-                                            let idx = u32::from_le_bytes(
-                                                params[base..base + 4].try_into().unwrap(),
-                                            );
-                                            let val = u32::from_le_bytes(
-                                                params[base + 4..base + 8].try_into().unwrap(),
-                                            );
-                                            if idx == 0x0d && val == 0 {
-                                                params[base + 4..base + 8]
-                                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                                            } else if idx == 0x0f && val == 0 {
-                                                let pci_bus = (rm_server.gpu_id() >> 8) & 0xff;
-                                                params[base + 4..base + 8]
-                                                    .copy_from_slice(&pci_bus.to_le_bytes());
-                                            }
-                                        }
-                                    }
+                                    let st = if ch.cmd == 0x2080_1823 {
+                                        nv_win_core::rmapi::controls::finish_bus_info(
+                                            st,
+                                            rm_server.gpu_id(),
+                                            params,
+                                        )
+                                    } else {
+                                        st
+                                    };
                                     ch.status = st.0;
                                     let _ = ch.encode(&mut payload[..RmControlInlineHeader::SIZE]);
                                     buf[0x2c..0x30]
@@ -2407,3 +2267,7 @@ impl GspRuntimeSession {
         dispatch_escape_with_gsp(rm_server, identity, None, buf)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/miniport/gsp.rs"]
+mod tests;

@@ -88,10 +88,65 @@ Append-only dated log of every performance experiment (baseline, landed, or reje
 - **Result:** Blocking the poller thread inside `submit_d3d_async` triggered `GspEvt 0x1004` / `ResetEng` and 0 recorded frames.
 - **Action:** Reverted immediately; final landed build (`20.0.16.2312`) keeps ONLY verified wins **Exp 2 + Exp 3**.
 
+## 2026-12-16 — RTX 5090 MTT 1920×1080 correctness control
 
+- **2430 rejected for timing.** Cyberpunk 2077 displayed a black window, logged hardware stalls and engine reset, then opened the error reporter. The run ended without a new summary. The previous run also had a node 3 stall at 52 seconds.
+- **2431 pending.** The locked-desktop control had no DWM crashes during the 31-second trace. Verify the unlocked session before running games. This build changes multiple correctness paths and cannot isolate an FPS effect.
+- No matched samples, ratio or optimization retained. See the [WDDM audit](../analysis/closed-driver-621/wddm-submission-audit.md).
 
+## 2026-12-16 — 2432 unlocked MTT control
 
+Both 2431 and 2432 completed a 31-second unlocked desktop trace without DWM crashes. A DMA allocation diagnostic occurred in both. The first 2432 game attempt stopped on a reporter process without proof of a crash. A subsequent monitored run reached the Cyberpunk 2077 benchmark scene, then recorded 0x887a0005 at about 31 seconds. No fresh summary was produced. The [dump and capture findings](../analysis/closed-driver-621/wddm-submission-audit.md#unlocked-verification-on-2026-12-16-vfio) exclude this run from FPS comparisons.
 
+## 2026-12-16 — Build 2457 paging correction and first clean MTT comparison
 
+Recorded a correctness baseline on the Windows VFIO guest. Restored the aperture ID, paging command generation and lifetime across partial submissions. All 16 fresh D3D12 buffers passed the zero and marker checks. The [three-run medians](scoreboard.md) for Cyberpunk High were 20.727 FPS on 2457 and 70.499 FPS on 621.01. All 58 invariant report fields matched. Do not count earlier corrupted runs toward an improvement or treat synthetic clock fields as measurements. Other games and visual equivalence remain open.
 
+## 2026-12-16 — 2458 indexed RM correction and Togges control
 
+Recorded the first matched Togges D3D12 tutorial comparison with engine caps disabled and SyncInterval zero. NVIDIA 621.01 measured 791.11 FPS and 2458 measured 61.67 FPS, medians of three windows. Exclude the earlier 124 FPS run. No 2457 baseline exists for the identical scene, so the indexed RM correction has no measured performance attribution. See the [results](scoreboard.md) and [RM comparison](../analysis/closed-driver-621/wddm-submission-audit.md).
+
+## 2026-12-16 — 2459 and 2460 private data
+
+The [application observer](../tools/observe_private.md) found a status mismatch for NVDX. After fixing full response initialization, stock differed in three words out of 15. Reproducing processor information from CPUID and Windows counters removed two more. Node count remains different. The CPU information query now matched twice on the reference VM. No benchmark ran under CDB. There is no measured speedup for these correctness changes.
+
+Untitled Goose Game on 2458 requested SyncInterval 1 on all 894 DXGI presents across three 15-second captures. The median window average was 20.00 FPS. A short stock check also requested interval 1. Exclude these recordings from the uncapped results. Wobbly Life ran its D3D11 menu on the RTX 5090 but remained at save loading without a signed-in Steam session. No Wobbly Life screenshot or FPS result qualifies from that test.
+
+## 2026-12-17 · Cyberpunk 2077 on signed 2471
+
+Recorded a correctness baseline following RM, mapping and recovery changes on 3dcf212. Three clean 1920×1080 runs gave 20.454 FPS median and 9.471 FPS median 1% low. The historical 621.01 control gave 70.499 and 57.937. Build 2457 gave 20.727 and 8.870. The change in average from 2457 is within 2471's 1.95% spread. No performance change accepted. Use the [reproduction and raw summaries](scoreboard.md) to compare the next fresh stock series. Confirm clock sources and submission timings before selecting a performance change.
+
+## 2026-12-17 · Togges on MTT
+
+Two triplets on signed 2471 gave 60.123 and 59.932 FPS versus 61.671 on 2458. The second spread of 3.29% overlaps the historical difference. The slowest 1% is more variable. Investigate the outliers and hardware state. No optimization accepted.
+
+## 2026-12-17 · Fresh 621.01 Cyberpunk control, repeat required
+
+Same physical 5090, virtual MTT 1920×1080, 2.51 High. Three clean benchmark runs returned 54.155, 67.435 and 63.805 FPS with 3,479, 4,332 and 4,099 frames. Median 63.805 and median 1% low 50.787. The 20.812% spread exceeds the 10% harness limit. Exclude this series from speedup claims. The host was also busy during parts of the test. All 58 comparable fields matched. Run two persisted an FSR2 list index change with identical value. A one-line diff and exact input restoration preceded run three. Separate instrumentation verified interval zero and changing clocks and power, documented in [parity.md](../parity.md). No optimization applied.
+
+## 2026-12-17 · Repeat controls before 2472
+
+Stock 621.01, original GB202, MTT 1920×1080. Each series contains three whole built-in benchmarks or three foreground 15 s PresentMon windows. FPS is the median of per-run averages. The 1% low uses the slowest 1% of frame times in each window. The interactive windows measure presents. Telemetry was collected separately.
+
+| Case | Averages (FPS) | Median FPS | 1% low FPS | Spread |
+|---|---|---:|---:|---:|
+| Cyberpunk 2077 High, second series | 60.412, 68.421, 68.943 | 68.421 | 38.956 | 12.468% |
+| Untitled Goose Game, opening path, VSync forced off globally | 109.566, 109.143, 109.235 | 109.235 | 62.950 | 0.387% |
+| Untitled Goose Game, same path, original DRS | 60.001, 59.994, 59.991 | 59.994 | 51.111 | 0.015% |
+| Togges D3D12, tutorial Walk prompt | 488.363, 464.657, 451.921 | 464.657 | 277.995 | 7.843% |
+| Togges, same scene, same PID and swap chain | 127.371, 134.124, 129.032 | 129.032 | 35.050 | 5.233% |
+
+Cyberpunk still exceeds the 10% limit. Goose requested interval 1 in both conditions. The VSync override lifted the plateau at the refresh rate. The original setting was absent before and after the test. Togges used interval 0, flags 0 in both series. The second series coincided with 44–49 runnable tasks and 1% idle on the 32-thread host. Post-window samples changed from P0 at 2895/14001 MHz to a mix including P3 and P5. The within-series spread alone misses this change. Exclude both series from performance comparisons pending stable controls. Recheck host CPU pressure and repeat the stock baseline under comparable load. No optimization applied.
+
+## 2026-12-17 · Wobbly Life stock control
+
+On 621.01, build 26808143 reached a new local world in the signed-in Steam session. Primary MTT1337 1920×1080 at 60 Hz, fullscreen window, Ultra, CTAA, all shadows, medium shadow resolution, high rain quality, HDR allowed and reflections on. Native VSync switched from On to Off, verified again after play. All 29,082 rows across the four sets used one DXGI chain, interval 0 and flags 512. Three approximately 15 s windows per set. The first set moved in traffic. Use the [sidewalk by the white fence](../assets/wobbly-62101.png) for a stationary comparison. In-game time advances even when the camera is stationary.
+
+| Stock scene | Averages (FPS) | Median | Slowest 1% | Spread | Post-run MHz (graphics / memory) | Post-run GPU busy | Post-run W |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Street | 170.332, 157.392, 157.210 | 157.392 | 109.066 | 8.337% | — | — | — |
+| Sidewalk A | 161.416, 166.142, 161.386 | 161.416 | 96.417 | 2.946% | 2565 / 7001 | 16% | 108.64 |
+| Sidewalk B | 144.930, 157.930, 161.182 | 157.930 | 108.524 | 10.291% | 2392 / 7001 | 15% | 104.12 |
+| Sidewalk C | 167.794, 172.749, 160.808 | 167.794 | 116.970 | 7.117% | 2565 / 7001 | 17% | 108.34 |
+
+Each telemetry column reports the median of nine samples after the last timed window. No sampling during scoring. Exclude B by the 10% rule. The longest interval in A was 30.78 ms, with 0.13 ms in the Present API and 30.55 ms reported CPU busy. In C the longest interval was 13.73 ms. VSync and the original display settings were restored. No candidate ratio or optimization claim. A third Cyberpunk stock repeat was interrupted by a desktop session change and discarded.

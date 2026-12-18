@@ -1,5 +1,74 @@
 # nvdriver-windows Performance Scoreboard
 
+## MTT Virtual Display Driver at 1920×1080
+
+### Cyberpunk 2077 2.51, 2026-12-17
+
+**Build 2471 reached 20.454 FPS** against the previous day's 70.499 FPS stock control. That is 0.290× stock on the same RTX 5090. The stock reference below is the 621.01 series from the next section. Each row summarizes three complete runs. We recovered the original frame logs for both earlier series by matching their saved summary hashes.
+
+| Driver | Run averages (FPS) | Median average | Median 1% low | Spread |
+|---|---|---:|---:|---:|
+| 621.01 (Dec 16) | 70.509, 70.197, 70.499 | 70.499 | 57.937 | 0.44% |
+| 2457 (Dec 16) | 20.727, 20.792, 20.698 | 20.727 | 8.870 | 0.45% |
+| 2471 (Dec 17) | 20.454, 20.598, 20.200 | 20.454 | 9.471 | 1.95% |
+
+The 2471 runs produced 1,369, 1,380 and 1,362 frames. All 58 comparable game report fields agreed, including High textures, FSR 2, 1920×1080, VSync off and no FPS clamp. The settings file SHA-256 was `80c95f0ddd581e75897242a4d3a8fa8cf84e17591a01d53ff60c4d725f5d7498`. We excluded the separate [visual pass](../assets/cyberpunk-2471.png). The game still reported 30,720 MiB and an unknown driver version. A fresh stock run, visual equivalence and reliable under-load GPU telemetry remain open.
+
+Use the game's own `summary.json` and adjacent `frames.csv` from each result directory, or export them as `NAME.json` and `NAME-frames.csv`. From the repository root run the following command with your six paths.
+
+```sh
+python perf/harness/compare_cyberpunk.py --stock s1.json s2.json s3.json --candidate c1.json c2.json c3.json
+```
+
+The [comparison](harness/compare_cyberpunk.py) checks report settings, frame indices, counts and duration. Each run's 1% low is 1,000 divided by the frame time in ms at zero-based index ⌊0.99 × N⌋ in ascending order. A spread above 10% suppresses the ratio and requests a repeat. The [file checks](harness/test_compare_cyberpunk.py) use synthetic reports.
+
+### Cyberpunk 2077 2.51, 2026-12-16
+
+Medians were **70.499 FPS on stock** and **20.727 FPS on 2457** (0.294×). Repeat spreads, (maximum average − minimum average) / median, were 0.44% and 0.45% respectively. The game wrote all six reports. Average FPS agrees with frame count divided by elapsed time to within 0.001. Min and max are the game's own statistics. The original log omitted 1% lows. The December 17 analysis above recovers them.
+
+| Driver | Run | Frames | Seconds | Avg FPS | Min FPS | Max FPS |
+|---|---:|---:|---:|---:|---:|---:|
+| 621.01 | 1 | 4,530 | 64.247 | 70.509 | 60.999 | 83.292 |
+| 621.01 | 2 | 4,510 | 64.247 | 70.197 | 60.505 | 82.477 |
+| 621.01 | 3 | 4,529 | 64.242 | 70.499 | 60.793 | 82.647 |
+| 2457 | 1 | 1,394 | 67.255 | 20.727 | 12.323 | 29.779 |
+| 2457 | 2 | 1,382 | 66.468 | 20.792 | 12.935 | 28.486 |
+| 2457 | 3 | 1,393 | 67.303 | 20.698 | 12.438 | 29.372 |
+
+Windows 11 build 26300, 16 GiB guest RAM, RTX 5090, MTT 1920×1080. High preset and textures, FSR 2 quality field 1, sharpness 0.5, fpsClamp −1. VSync, frame generation, dynamic resolution and ray tracing were off. Each run used an unlocked desktop without lab screenshots or ETW capture. The game reported 32,187 MiB for NVIDIA and 30,720 MiB for 2457. All 58 fields outside adapter name, driver version, GPU memory and timing statistics matched. This table uses the later stock control on the same setup. The earlier 70.04 FPS control and diagnostic runs are excluded.
+
+See the [paging audit](../analysis/closed-driver-621/wddm-submission-audit.md) for visual checks. Two sampled runs showed the lighting correction. The data do not establish pixel equivalence or an optimization win.
+
+### Togges tutorial, D3D12, 2026-12-17
+
+Build 2471 recorded two consecutive sets of three windows in the same [Walk scene](../assets/togges-2471.png). The first median was 0.076× the previous day's stock reference. Treat this as an investigation baseline while the near-60 FPS behavior is unresolved.
+
+| Driver | Window 1 | Window 2 | Window 3 | Median FPS | Slowest 1% | p99-derived FPS | Spread |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 621.01 (Dec 16) | 771.53 | 791.11 | 791.78 | 791.11 | 580.79 | 619.08 | 2.56% |
+| 2458 (Dec 16) | 61.67 | 61.70 | 61.54 | 61.67 | 56.01 | 56.40 | 0.26% |
+| 2471 | 59.86 | 60.12 | 60.13 | 60.12 | 46.47 | 54.57 | 0.45% |
+| 2471 repeat | 58.78 | 59.93 | 60.75 | 59.93 | 39.20 | 50.86 | 3.29% |
+
+Same scale, quality, frame limits and timing method as December 16. All 5,385 positive intervals on 2471 belong to one process and swap chain, with SyncInterval and PresentFlags zero. Screenshots before and after both series showed the same in-world view. Slowest 1% follows the original Togges calculation below. The adjacent column uses the Cyberpunk percentile method for comparison. The median mean time in Present was 0.241 and 0.237 ms. After timing, Windows reported 98.77–100.25% GPU Engine activity for graphics node 3 across four samples. OS accounting includes timing error. Hardware clocks and power remain unverified.
+
+### Togges tutorial, D3D12, 2026-12-16
+
+Same save, stationary at the first Walk prompt. The rate measures DXGI presents in one simple scene. It does not describe the entire game or frames visible on the 60 Hz desktop.
+
+| Driver | Window 1 | Window 2 | Window 3 | Median FPS | Median 1% low | Spread |
+|---|---:|---:|---:|---:|---:|---:|
+| 621.01 | 771.53 | 791.11 | 791.78 | 791.11 | 580.79 | 2.56% |
+| 2458 | 61.67 | 61.70 | 61.54 | 61.67 | 56.01 | 0.26% |
+
+The ratio of median averages is 0.078×. Each window used PresentMon 2.6.1 for 15 seconds with one process and swap chain. SyncInterval was zero throughout. Average FPS uses 1,000 divided by mean positive MsBetweenPresents. The 1% low uses the mean of the slowest 1% of intervals, rounded up to a whole frame. A foreground check spanned all three windows with screenshots outside the timed section.
+
+Mean time inside Present was 0.17 ms on both drivers. Most of the 16.22 ms average interval on 2458 lies outside that API. These traces alone cannot distinguish GPU work from other waits.
+
+Both drivers ran `-dx12`, 1920×1080, resolution scale 100%, High, quality values 3, VSync off and frame-rate limit zero. Engine.ini disabled frame smoothing and fixed frame rate and set t.MaxFPS and r.VSync to zero. GameUserSettings.ini SHA-256 `fa313b1dd4d2aa14979f0476b3e706989317237b89412dc0be4cb422dfea9567`. Excluded an earlier menu run and a 124 FPS plateau before the engine changes.
+
+## Historical VirtIO baseline at 1280×800
+
 **Target:** `> 2.00x` Avg FPS vs. Stock `nvlddmkm.sys` (`32.0.16.2101`) on **every game** at identical resolution (`1280×800`) and quality.
 **Score:** Geometric mean of `(nvdriver Avg FPS / Stock Avg FPS)` across Set A (`goose`, `togges`, `heaven`). Higher is better.
 

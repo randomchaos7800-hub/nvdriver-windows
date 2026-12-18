@@ -59,6 +59,10 @@ cd nvdriver-windows
 .\tools\install_driver.ps1 -BuildFromSource
 ```
 
+In a disposable Windows test VM, the source installer stages local UMD data in a private temporary directory. When the installed NVIDIA driver uses separate NVAPI loaders, the local package includes the matching signed 32-bit and 64-bit implementations from the same DriverStore directory. Keep this package on that machine. The default `tools/package_driver.ps1` build excludes those files.
+
+After validating the SYS, run `tools/test_package_driver.ps1` to check staging and clean restaging with WDK Inf2Cat. This test does not install a driver.
+
 ---
 
 ## Live Verified RTX 5090 Workloads & Benchmarks
@@ -74,10 +78,37 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 | **NVDEC Hardware Decode** | `nvcuvid.dll` capability & decoder probe | **H.264 / HEVC / AV1** (`2x NVDEC`, up to `8192×8192`) |
 | **NVENC Hardware Encode (Unlocked)** | `nvEncodeAPI64.dll` concurrent session stress test | **10 / 10 concurrent sessions** (GeForce consumer cap bypassed) |
 | **Vulkan 1.4 & OpenGL 4.6** | `vkCreateInstance` / `vkEnumeratePhysicalDevices` & WGL probe | **Live RTX 5090 enumeration** (`physical_devices = 1`) |
-| **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · `2407 MHz` GR / `14001 MHz` MEM / `1950 MHz` Video |
-| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `808 B <= 1024 B` · `0` SIMD/FP · `FORCE_INTEGRITY` |
+| **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · clock fields include fixed defaults and cannot establish operating frequencies |
+| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `824 B <= 1024 B` (2460) · `0` SIMD/FP · `FORCE_INTEGRITY` |
 
-### Head-to-Head RTX 5090 3D Gaming & Graphics Benchmarks (`nvdriver_wddm.sys` vs. Stock `nvlddmkm.sys`)
+### RTX 5090 gaming verification on MTT at 1920×1080
+
+Build 2471 completed three uncapped Cyberpunk 2077 2.51 High runs in the RTX 5090 Windows guest. All 58 comparable fields agreed with the December 16 stock series. See the [run averages and 1% lows](perf/scoreboard.md).
+
+| Workload | NVIDIA 621.01 median | nvdriver median (build) | Relative FPS |
+|---|---:|---:|---:|
+| Cyberpunk 2077 built-in benchmark | 70.50 | 20.45 (2471) | 0.290× |
+| Togges D3D12 tutorial | 791.11 | 60.12 (2471) | 0.076× |
+
+Build 2457 restored GPU memory clearing across partial paging submissions. Two separate visual checks showed normal lighting in the sampled scenes. This is a timing baseline. Pixel equivalence and a four-game score remain open. See the [WDDM audit](analysis/closed-driver-621/wddm-submission-audit.md) for the readback test, validation and remaining coverage.
+
+Togges measures application presents during three 15-second windows in one stationary tutorial scene. A repeat on build 2471 reached 59.93 FPS. Both series requested interval zero. The near-60 FPS behavior is under investigation. [Settings and 1% lows](perf/scoreboard.md) are recorded separately. Untitled Goose Game and Wobbly Life still need matched uncapped results on MTT. The older captures below include Heaven and use a different presentation path.
+
+#### In-world captures on MTT
+
+| Cyberpunk 2077 built-in scene · 2471 | Togges tutorial · 2471 | Untitled Goose Game · 2458 |
+|---|---|---|
+| [![Palm trees and towers in the Cyberpunk benchmark](assets/cyberpunk-2471.png)](assets/cyberpunk-2471.png) | [![Walk prompt over the first platform](assets/togges-2471.png)](assets/togges-2471.png) | [![Goose on the garden path](assets/goose-2458.png)](assets/goose-2458.png) |
+
+Each image opens the original 1920×1080 frame. The Goose captures requested VSync and are excluded from the uncapped table. Wobbly Life has no verified in-world frame from the current MTT run.
+
+#### Driver comparison
+
+Build 2467 passes all six validation gates. On the same RTX 5090, 2467 and NVIDIA 621.01 agreed on the 13 ordered engine IDs, both availability masks, the segment count and both aperture limits. Three queries on each driver now return the same 140 class IDs in order. The port uses the measured single-GB202 inventory. Both drivers denied the user-mode property query, leaving its payload untested.
+
+The [paired probe](tools/observe_private.md#compare-the-same-full-nvdx-query-across-boots) found 4,673 differing bytes when the two installations answered the same 52,728-byte private adapter request. The raw total includes per-process and per-boot differences. Both drivers identified their own caller and adapter correctly. The [workload observer](tools/observe_private.md#compare-the-complete-first-request) separately checked the first real request in Togges and a direct/copy test. The Rust responder matched 2467 on Togges. The direct/copy test differed by one CPU-speed byte. NVIDIA exposed 17 scheduler nodes while the port supports five, and the port still reports fixed clock values. See the [audit and measurements](analysis/closed-driver-621/wddm-submission-audit.md#installed-build-2467). The [2471 follow-up](parity.md#8-implementation-and-validation-log) recorded 4,668 differing bytes in 402 ranges and 71 differing DxgKrnl event groups. Six validation gates passed. The node count, clocks and local memory limit still differ.
+
+### Historical RTX 5090 results on VirtIO GPU DOD
 
 Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GPU DOD display)** with **GeForce RTX 5090 (`GB202`)** running `nvdriver_wddm.sys` (`v20.0.16.2294`–`v20.0.16.2303`) vs. proprietary NVIDIA `nvlddmkm.sys` (`621.01`):
 
@@ -88,7 +119,7 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GP
 | **Unigine Heaven 4.0** (Unigine) | D3D11 | **Live 3D fullscreen** (1280x800, tessellation + lighting + DoF) | Reference | Crisp tessellated cobblestone village, airship & shadows, 0 errors/hangs |
 | **Wobbly Life** (Unity) | D3D11 | **Live fullscreen** (1280x800, animated snow & scene) | Reference | Smooth fullscreen hardware render, 0 errors/hangs |
 | **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **155–160 FPS** in GDDR7 VRAM (`3.21 FPS` pre-VRAM fix, `statusCode: SUCCESS`, 5,766–63,799 GPU submits) | 8.18–9.0 FPS (cross-adapter capped) | `NVGL` VRAM Segment 1 routing yields 50x speedup; cross-adapter Vulkan swapchain present WIP |
-| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launches cleanly; 0 BSODs; Node 0/1/2 clean; **2,050+ Node 3 TSG dispatches** (35s runtime) | Full benchmark | Stock Primary->Sibling `tsg_sync_va` barrier & Node 2 paging queue fix landed; late D3D12 TDR WIP |
+| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launch observed, no completed benchmark | No matched result | Later 2430 control recorded GPU stalls and engine reset |
 
 <p align="center">
   <img src="assets/gaming_montage.png" width="100%" alt="4-panel live 3D montage on RTX 5090 running pure-Rust nvdriver_wddm.sys: Unigine Heaven 4.0, Togges, Wobbly Life, and Untitled Goose Game" />
