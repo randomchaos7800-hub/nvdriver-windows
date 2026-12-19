@@ -253,8 +253,8 @@ unsafe fn handle_admin_rm_control_nvos54(
     };
 
     // Marshal pointer-bearing `NV2080_CTRL_CMD_BUS_GET_INFO` (`0x2080_1802`, 16B:
-    // `+0x00 busInfoListSize`, `+0x08 NvP64 busInfoList`) into fixed 404-byte (`0x194` B)
-    // `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` (`0x2080_1823`, max 50 entries) at PASSIVE_LEVEL.
+    // `+0x00 busInfoListSize`, `+0x08 NvP64 busInfoList`) into fixed 420-byte (`0x1a4` B)
+    // `NV2080_CTRL_BUS_GET_INFO_V2_PARAMS` (`0x2080_1823`, max 52 entries) at PASSIVE_LEVEL.
     let mut bus_info_user_ptr: u64 = 0;
     let mut bus_info_count: usize = 0;
     let mut bus_v2_raw: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -336,35 +336,13 @@ unsafe fn handle_admin_rm_control_nvos54(
             let vslice =
                 unsafe { core::slice::from_raw_parts_mut(bus_v2_raw.cast::<u8>(), bus_v2_len) };
             let gsp = unsafe { &mut *ctx.gsp_session };
-            match gsp.forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice) {
-                Ok(s) => {
-                    if s == NvStatus::OK && vslice.len() >= 12 {
-                        let cnt = u32::from_le_bytes(vslice[0..4].try_into().unwrap()) as usize;
-                        let max_items = (vslice.len() - 4) / 8;
-                        for i in 0..cnt.min(max_items) {
-                            let base = 4 + i * 8;
-                            let idx =
-                                u32::from_le_bytes(vslice[base..base + 4].try_into().unwrap());
-                            let val =
-                                u32::from_le_bytes(vslice[base + 4..base + 8].try_into().unwrap());
-                            if idx == 0x0d && val == 0 {
-                                vslice[base + 4..base + 8]
-                                    .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                            } else if idx == 0x0f && val == 0 {
-                                let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                                vslice[base + 4..base + 8].copy_from_slice(&pci_bus.to_le_bytes());
-                            }
-                        }
-                    }
-                    s
-                }
-                Err(_) => NvStatus::NOT_SUPPORTED,
-            }
+            let st = gsp
+                .forward_rm_control_live(&mut ctx.bar0_map, 0x2080_1823, vslice)
+                .unwrap_or_else(|status| status);
+            nv_win_core::rmapi::controls::finish_bus_info(st, ctx.rm_server.gpu_id(), vslice)
         } else {
-            // When live RTX 5090 GSP-RM is online, prefer live silicon GSP-RM for all flat
-            // `NV0080`/`NV2080` telemetry & hardware controls while preserving CPU-local controls
-            // (`0x2080_0406` timer correlation, `0x2080_0142` GPU ID, `0x2080_014a` RUSD probe)
-            // and explicit `nvdriver` unlock controls (`0x0080_0289` virtualization mode).
+            // The shared forwarding predicate below also keeps the R620
+            // identity provider (2080014ah) on the same path as KMT escapes.
             let keep_local_first = matches!(req.cmd, 0x2080_0406 | 0x0080_0289 | 0x2080_0142);
             let can_gsp = !keep_local_first
                 && !ctx.gsp_session.is_null()
@@ -377,33 +355,19 @@ unsafe fn handle_admin_rm_control_nvos54(
                 let gsp = unsafe { &mut *ctx.gsp_session };
                 if gsp.ready {
                     match gsp.forward_rm_control_live(&mut ctx.bar0_map, req.cmd, params_slice) {
-                        Ok(gsp_st) => {
-                            if req.cmd == 0x2080_1823
-                                && gsp_st == NvStatus::OK
-                                && params_slice.len() >= 12
-                            {
-                                let cnt = u32::from_le_bytes(params_slice[0..4].try_into().unwrap())
-                                    as usize;
-                                let max_items = (params_slice.len() - 4) / 8;
-                                for i in 0..cnt.min(max_items) {
-                                    let base = 4 + i * 8;
-                                    let idx = u32::from_le_bytes(
-                                        params_slice[base..base + 4].try_into().unwrap(),
-                                    );
-                                    let val = u32::from_le_bytes(
-                                        params_slice[base + 4..base + 8].try_into().unwrap(),
-                                    );
-                                    if idx == 0x0d && val == 0 {
-                                        params_slice[base + 4..base + 8]
-                                            .copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                                    } else if idx == 0x0f && val == 0 {
-                                        let pci_bus = (ctx.rm_server.gpu_id() >> 8) & 0xff;
-                                        params_slice[base + 4..base + 8]
-                                            .copy_from_slice(&pci_bus.to_le_bytes());
-                                    }
-                                }
-                            }
-                            gsp_st
+                        Ok(st) if req.cmd == 0x2080_1823 => {
+                            nv_win_core::rmapi::controls::finish_bus_info(
+                                st,
+                                ctx.rm_server.gpu_id(),
+                                params_slice,
+                            )
+                        }
+                        Ok(st) => st,
+                        Err(st)
+                            if matches!(req.cmd, 0x2080_1823 | 0x2080_1303)
+                                && st != NvStatus::NOT_SUPPORTED =>
+                        {
+                            st
                         }
                         Err(_) => ctx.rm_server.dispatch_control_params(
                             identity,
@@ -542,6 +506,11 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         let written = klog::read_into(out);
         return unsafe { complete_irp(irp, NtStatus::SUCCESS, written) };
     }
+    // METHOD_BUFFERED, 14198aef0. Screen lengths before constructing a
+    // slice. The output may be larger than the initialized input.
+    if ioctl == IOCTL_NV_ADMIN_ESCAPE && (in_len < 0x3c || out_len < in_len) {
+        return unsafe { complete_irp(irp, NtStatus::BUFFER_TOO_SMALL, 0) };
+    }
     let buf_len = in_len.min(out_len);
     if sys_buf.is_null() || buf_len == 0 {
         klog::record(
@@ -555,6 +524,25 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     let buf = unsafe { core::slice::from_raw_parts_mut(sys_buf.cast::<u8>(), buf_len) };
+    let mode = unsafe { (*irp).requestor_mode };
+    if ioctl == IOCTL_NV_ADMIN_ESCAPE {
+        // Pointer controls take a fast path below. They must pass the
+        // same preflight before decoding or marshaling any parameters.
+        let proceed = match nv_win_core::rmapi::check_admin_escape(buf, out_len, mode) {
+            Ok(v) => v,
+            Err(st) => return unsafe { complete_irp(irp, st, 0) },
+        };
+        // A successful 08de0008 reports OutputBufferLength. Initialize
+        // any suffix that did not come from the I/O manager's input.
+        if out_len > in_len {
+            unsafe {
+                core::ptr::write_bytes(sys_buf.cast::<u8>().add(in_len), 0, out_len - in_len);
+            }
+        }
+        if !proceed {
+            return unsafe { complete_irp(irp, NtStatus::SUCCESS, out_len) };
+        }
+    }
     let ctx_ptr = ACTIVE_ADAPTER_CTX.load(Ordering::Acquire);
     let (esc_id, esc_sub) = if ioctl == IOCTL_NV_ADMIN_ESCAPE && buf.len() >= 0x3c {
         // NvAdminIoctlHeader is 12 bytes (0x00..0x0c); NvlEscapeHeader starts at +0x0c:
@@ -564,7 +552,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
             0x0500_002b | 0x0500_0024 if buf.len() >= 0x48 => {
                 u32::from_le_bytes(buf[0x44..0x48].try_into().unwrap())
             }
-            0x0500_0003 | 0x0500_0021 | 0x0500_002a if buf.len() >= 0x4c => {
+            0x0500_0003 | 0x0500_000a | 0x0500_001d | 0x0500_0022 | 0x0500_002a
+                if buf.len() >= 0x4c =>
+            {
                 u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap())
             }
             _ => u32::from_le_bytes(buf[0x0c..0x10].try_into().unwrap()),
@@ -583,7 +573,7 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             ctx.rm_server.dispatch_admin_enum_adapters(buf)
         } else {
-            ctx.rm_server.dispatch_admin_ioctl(identity, buf)
+            ctx.rm_server.dispatch_admin_mode(identity, buf, mode)
         }
     } else {
         let srv_ptr = ADMIN_RM_SERVER.load(Ordering::Acquire);
@@ -595,15 +585,15 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
         if ioctl == IOCTL_NV_ADMIN_ENUM_ADAPTERS {
             srv.dispatch_admin_enum_adapters(buf)
         } else {
-            srv.dispatch_admin_ioctl(None, buf)
+            srv.dispatch_admin_mode(None, buf, mode)
         }
     };
 
-    // For pointer-based root client allocation (`0x05000003` / `0x05000021`), write the allocated
+    // For pointer-based root client allocation (`0x05000003`), write the allocated
     // `h_client` into `*pAllocParms` back at PASSIVE_LEVEL so `nvml.dll` / `nvcuda64.dll` receive it.
     if res.is_ok()
         && ioctl == IOCTL_NV_ADMIN_ESCAPE
-        && (esc_id == esc_id::RM_ALLOC_NVOS21 || esc_id == esc_id::RM_ALLOC_WITH_RIGHTS)
+        && esc_id == esc_id::RM_ALLOC_NVOS21
         && buf.len() >= 0x5c
     {
         let class_id = u32::from_le_bytes(buf[0x48..0x4c].try_into().unwrap());
@@ -630,6 +620,9 @@ unsafe fn handle_admin_device_control(irp: *mut Irp) -> NtStatusRaw {
     }
 
     match res {
+        Ok(_) if ioctl == IOCTL_NV_ADMIN_ESCAPE => unsafe {
+            complete_irp(irp, NtStatus::SUCCESS, out_len)
+        },
         Ok(written) => unsafe { complete_irp(irp, NtStatus::SUCCESS, written) },
         Err(nv_err) => unsafe { complete_irp(irp, NtStatus::from_nv_status(nv_err), 0) },
     }
@@ -708,7 +701,7 @@ pub unsafe fn ensure_admin_device_created() -> NtStatus {
     let srv_ptr = srv_raw.cast::<RmServer>();
     unsafe {
         core::ptr::write_bytes(srv_ptr, 0, 1);
-        (*srv_ptr).init_zeroed();
+        crate::dxgk::rm_pool::initialize(&mut *srv_ptr);
     }
 
     let mut dev_name = UnicodeString::empty();
@@ -796,6 +789,8 @@ pub unsafe fn destroy_admin_device() {
     }
     let srv_ptr = ADMIN_RM_SERVER.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !srv_ptr.is_null() {
+        // The last adapter is quiescent and the server is unpublished.
+        unsafe { (*srv_ptr).unregister_gpu() };
         unsafe { ExFreePoolWithTag(srv_ptr.cast(), NVWIN_POOL_TAG) };
     }
 }
