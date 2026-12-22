@@ -74,7 +74,9 @@ if ($Uninstall) {
 
 # Resolve package directory (supports running from unzipped release dir OR from repo tools/)
 if ([string]::IsNullOrWhiteSpace($PackageDir)) {
-    if (Test-Path (Join-Path $PSScriptRoot "nvdriver_wddm.inf")) {
+    if ($BuildFromSource) {
+        $PackageDir = Join-Path ([IO.Path]::GetTempPath()) ("nvdriver-local-" + [Guid]::NewGuid().ToString('N'))
+    } elseif (Test-Path (Join-Path $PSScriptRoot "nvdriver_wddm.inf")) {
         $PackageDir = $PSScriptRoot
     } else {
         $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -123,6 +125,10 @@ if ($BuildFromSource) {
     Export-Certificate -Cert $Cert -FilePath (Join-Path $PackageDir "nvdriver_wddm_test.cer") -Force | Out-Null
 }
 
+$PackageDir = $PackageDir.Trim('"')
+if ($PackageDir.Length -gt 3 -or ($PackageDir.Length -gt 1 -and -not $PackageDir.EndsWith(':\'))) {
+    $PackageDir = $PackageDir.TrimEnd('\')
+}
 $InfPath = Join-Path $PackageDir "nvdriver_wddm.inf"
 $SysFile = Join-Path $PackageDir "nvdriver_wddm.sys"
 $CerPath = Join-Path $PackageDir "nvdriver_wddm_test.cer"
@@ -157,8 +163,14 @@ if (-not $SkipTestSigningCheck) {
 # Trust test-signing certificate
 if (Test-Path $CerPath) {
     Write-Host "==> Importing test-signing certificate into LocalMachine Root & TrustedPublisher..." -ForegroundColor Cyan
-    Import-Certificate -FilePath $CerPath -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
-    Import-Certificate -FilePath $CerPath -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+    foreach ($store in @("Root", "TrustedPublisher")) {
+        try {
+            Import-Certificate -FilePath $CerPath -CertStoreLocation "Cert:\LocalMachine\$store" -ErrorAction Stop | Out-Null
+        } catch {
+            & certutil -f -addstore $store $CerPath | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw }
+        }
+    }
 } else {
     Write-Warning "nvdriver_wddm_test.cer not found in $PackageDir; assuming signing certificate is already trusted."
 }
@@ -171,8 +183,14 @@ if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) {
 }
 
 # Wire local host DriverStore UMD paths (Direct3D / Vulkan / OpenGL) if stock NVIDIA UMDs exist
-$hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv_dispi.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
-    Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
+# A local package already registers paths from its matching UMD branch.
+# Do not overwrite them with another version from the DriverStore.
+$hostUmdDir = $null
+if (!(Test-Path (Join-Path $PackageDir 'nvcubins.bin'))) {
+    $hostUmdDir = Get-ChildItem "C:\Windows\System32\DriverStore\FileRepository\nv*.inf_*\nvldumdx.dll" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 1 | ForEach-Object { Split-Path -Parent $_.FullName }
+}
 if ($hostUmdDir) {
     $nvldumdx = Join-Path $hostUmdDir "nvldumdx.dll"
     $nvd3d12scx = Join-Path $hostUmdDir "nvd3d12scx.dll"

@@ -3,37 +3,71 @@ EXPORTS
     DbgPrintEx
     ExAllocatePool2
     ExFreePoolWithTag
+    IoAllocateIrp
     IoBuildDeviceIoControlRequest
+    IoBuildSynchronousFsdRequest
     IoCreateDevice
     IoCreateSymbolicLink
     IoDeleteDevice
     IoDeleteSymbolicLink
+    IoEnumerateDeviceObjectList
+    IoFreeIrp
+    IoGetAttachedDeviceReference
     IoGetCurrentProcess
+    IoGetDeviceAttachmentBaseRef
     IoGetDeviceObjectPointer
+    IoGetDeviceProperty
+    IoOpenDeviceRegistryKey
+    IoOpenDriverRegistryKey
     IofCallDriver
     IofCompleteRequest
+    KeAcquireInStackQueuedSpinLock
     KeAcquireSpinLockAtDpcLevel
     KeAcquireSpinLockRaiseToDpc
     KeBugCheckEx
+    KeClearEvent
     KeDelayExecutionThread
     KeGetCurrentIrql
     KeInitializeEvent
+    KeInitializeMutex
     KeInitializeSpinLock
+    KeLowerIrql
+    KeQueryActiveProcessorCountEx
     KeQueryUnbiasedInterruptTime
+    KeReadStateEvent
+    KeReleaseInStackQueuedSpinLock
+    KeReleaseMutex
     KeReleaseSpinLock
     KeReleaseSpinLockFromDpcLevel
+    KeSetEvent
+    KeWaitForMultipleObjects
     KeWaitForSingleObject
+    KfRaiseIrql
     MmAllocateContiguousMemorySpecifyCache
     MmCopyVirtualMemory
     MmFreeContiguousMemory
     MmFreeContiguousMemorySpecifyCache
     MmGetPhysicalAddress
+    MmMapIoSpace
     MmMapIoSpaceEx
+    MmMapLockedPagesSpecifyCache
     MmUnmapIoSpace
+    MmUnmapLockedPages
+    ObReferenceObjectByHandle
     ObfDereferenceObject
+    PsCreateSystemThread
+    PsGetCurrentProcessId
+    PsGetCurrentThread
+    PsTerminateSystemThread
+    RtlCmDecodeMemIoResource
+    RtlGetVersion
     RtlInitUnicodeString
     ZwClose
     ZwCreateFile
+    ZwEnumerateValueKey
+    ZwOpenKey
     ZwQueryInformationFile
+    ZwQueryKey
+    ZwQueryValueKey
     ZwReadFile
     ZwWriteFile

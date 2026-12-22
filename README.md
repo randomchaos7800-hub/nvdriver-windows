@@ -1,18 +1,18 @@
 # nvdriver-windows — The Official Unofficial NVIDIA Windows Driver
 
 <p align="center">
-  <a href="https://github.com/nvdriver/nvdriver-windows/releases/download/v0.2.0/nvdriver-windows-v0.2.0-win64.msi">
-    <img src="https://img.shields.io/badge/Download_Windows_Installer-v0.2.0_(.msi)-76B900?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer (.msi)" />
+  <a href="https://github.com/nvdriver/nvdriver-windows/releases/download/v0.3.0/nvdriver-windows-v0.3.0-win64.msi">
+    <img src="https://img.shields.io/badge/Download_Windows_Installer-v0.3.0_(.msi)-76B900?style=for-the-badge&logo=windows&logoColor=white" alt="Download Windows Installer (.msi)" />
   </a>
-  <a href="https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.2.0">
-    <img src="https://img.shields.io/badge/GitHub_Release-v0.2.0_Alpha-blue?style=for-the-badge&logo=github" alt="GitHub Release v0.2.0" />
+  <a href="https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0">
+    <img src="https://img.shields.io/badge/GitHub_Release-v0.3.0_Alpha-blue?style=for-the-badge&logo=github" alt="GitHub Release v0.3.0" />
   </a>
-  <a href="https://github.com/nvdriver/nvdriver-windows/releases/download/v0.2.0/nvdriver-windows-v0.2.0-win64.zip">
-    <img src="https://img.shields.io/badge/Portable_Zip-v0.2.0_(.zip)-555555?style=for-the-badge" alt="Download Portable Zip" />
+  <a href="https://github.com/nvdriver/nvdriver-windows/releases/download/v0.3.0/nvdriver-windows-v0.3.0-win64.zip">
+    <img src="https://img.shields.io/badge/Portable_Zip-v0.3.0_(.zip)-555555?style=for-the-badge" alt="Download Portable Zip" />
   </a>
 </p>
 
-> **Direct Download (64-bit Windows 10 / 11):** **[`nvdriver-windows-v0.2.0-win64.msi`](https://github.com/nvdriver/nvdriver-windows/releases/download/v0.2.0/nvdriver-windows-v0.2.0-win64.msi)** · [All Release Assets & SHA-256 Checksums](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.2.0) · [Quick Install & Rollback Guide](#quick-install)
+> **Direct Download (64-bit Windows 10 / 11):** **[`nvdriver-windows-v0.3.0-win64.msi`](https://github.com/nvdriver/nvdriver-windows/releases/download/v0.3.0/nvdriver-windows-v0.3.0-win64.msi)** · [All Release Assets & SHA-256 Checksums](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0) · [Quick Install & Rollback Guide](#quick-install)
 
 <img width="1376" height="768" alt="nvdriver-windows - The Official Unofficial NVIDIA Windows Driver" src="assets/hero.jpg" />
 
@@ -20,10 +20,32 @@
 
 **A 100% Rust (`#![no_std]`), clean-room, open-source NVIDIA WDDM 3.3 kernel-mode driver (`nvdriver_wddm.sys`) for Windows — built on the architecture and hardware research of [`nvdriver/nvdriver`](https://github.com/nvdriver/nvdriver).**
 
-> **Project Status: Alpha Release ([`v0.2.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.2.0) · WDDM 3.3 `20.0.16.2171`) — Installable (`.msi`) & Live-Verified on RTX 5090**
-> `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), Vulkan 1.4, OpenGL 4.6, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
+> **Project Status: Alpha Release ([`v0.3.0`](https://github.com/nvdriver/nvdriver-windows/releases/tag/v0.3.0) · WDDM 3.3 `20.0.16.2511`) — Installable (`.msi`) & Live-Verified on RTX 5090**
+> `nvdriver_wddm.sys` is **installable today** via our standard Windows Installer (**`.msi`**) or PowerShell installer ([`tools/install_driver.ps1`](tools/install_driver.ps1)) and is **live-verified on an NVIDIA GeForce RTX 5090 (`GB202`)** running **D3D12 & D3D11 3D games** (Cyberpunk 2077 2.51, Black Myth: Wukong, Togges, Untitled Goose Game, Wobbly Life), CUDA 13.5 (`llama.cpp`), ONNX Runtime CUDA/cuDNN 9, DirectML/Windows ML (D3D12), Vulkan 1.4, OpenGL 4.6, hardware NVDEC (H.264/HEVC/AV1), **unlocked concurrent NVENC (10/10 sessions)**, and full `nvidia-smi` telemetry (`0 ERR!`).
 >
-> **Honest alpha caveats:** Full 3D gaming (D3D12 depth/stencil `ZCull`), bare-metal HDMI/DP monitor scanout, and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
+> **Honest alpha caveats:** Bare-metal HDMI/DP monitor scanout and non-`GB202` live Windows silicon bring-up are still in active development — see [Known Limitations](#known-limitations) below.
+
+---
+
+## Live RTX 5090 In-World Screenshots & Comparative Benchmarks
+
+All screenshots and benchmarks below were captured live on a physical **NVIDIA GeForce RTX 5090 (`GB202`, 32 GiB GDDR7)** running Windows 11 Pro x64 (KVM/VFIO, 1920×1080 60 Hz MTT) on pure `#![no_std]` Rust **`nvdriver_wddm.sys`** with **zero TDRs, zero DWM restarts, and zero System display errors**.
+
+[![Cyberpunk 2077 2.51 rendered live on pure-Rust nvdriver_wddm.sys 20.0.16.2511 (RTX 5090, 71.49 FPS median — 1.025x stock NVIDIA 621.01)](assets/cyberpunk-2511.png)](assets/cyberpunk-2511.png)
+
+| **Black Myth: Wukong** (UE5 D3D12 · 1080p Cinematic · `91 FPS` avg) | **Untitled Goose Game** (Unity D3D11 · `nvdriver` `2458`) |
+|---|---|
+| [![Black Myth: Wukong UE5 temple gate rendered live on pure-Rust nvdriver_wddm.sys v0.3.0 (RTX 5090, 1080p Cinematic, 91 FPS)](assets/wukong-2512.png)](assets/wukong-2512.png) | [![Untitled Goose Game garden path rendered on nvdriver_wddm.sys 2458](assets/goose-2458.png)](assets/goose-2458.png) |
+
+### Current Uncapped Gaming Benchmarks (`nvdriver_wddm.sys` `v0.3.0` vs. Stock NVIDIA `621.01`)
+
+Only **uncapped** current results are shown below (full experiment logs and historical baselines are archived in [perf/scoreboard.md](perf/scoreboard.md) and [perf/optimization_status.md](perf/optimization_status.md)).
+
+| Game & API | Stock NVIDIA `621.01` | `nvdriver_wddm.sys` (`v0.3.0`) | Notes |
+|---|---:|---:|---|
+| **Cyberpunk 2077 2.51** (D3D12, `SUITE`: 1080p High + FSR2 Quality 0.5) | 69.75 FPS (`57.44` 1% low) | **71.49 FPS** (**`57.97`** 1% low) | **1.025× stock avg** & higher 1% low (3-repeat median `70.46 / 71.49 / 71.61`, `1.61%` spread; verified via [`compare_cyberpunk.py`](perf/harness/compare_cyberpunk.py)) |
+| **Black Myth: Wukong** (UE5 D3D12, 1080p Cinematic, SR 100, FG On, RT Off) | — *(not yet paired)* | **91 FPS** (**`82`** 5th pct · `111` max) | Built-in Benchmark Tool (`NVIDIA GeForce RTX 5090 (nvdriver-windows)`, single run; [official scorecard](assets/wukong-2512-results.png)) |
+| **Togges** (UE4 D3D12, 1080p uncapped `sync=0`) | 744.71–791.11 FPS (`557.88–619.08` 1% low, Walk tutorial) | **797.78 FPS** (**`633.07`** 1% low, title/menu) · **789.94 FPS** (**`627.08`** 1% low, `SAVE B` 3D intro) | 3-repeat medians (`0.512%` / `2.125%` spread); stock baseline was measured at the Walk tutorial (different scene) |
 
 ---
 
@@ -35,14 +57,14 @@
    ```powershell
    bcdedit /set testsigning on
    ```
-2. Download and double-click **`nvdriver-windows-v0.2.0-win64.msi`** from [GitHub Releases](https://github.com/nvdriver/nvdriver-windows/releases).
+2. Download and double-click **`nvdriver-windows-v0.3.0-win64.msi`** from [GitHub Releases](https://github.com/nvdriver/nvdriver-windows/releases).
    The Windows Installer wizard trusts `nvdriver_wddm_test.cer`, installs `nvdriver_wddm.inf` via `pnputil`, wires your local Windows DriverStore NVIDIA UMD paths (without redistributing any proprietary binaries), and registers in **Windows Settings → Apps**.
 
-To roll back cleanly to the stock NVIDIA driver at any time, simply uninstall **`nvdriver-windows`** from **Windows Settings → Apps** (or run `msiexec /x nvdriver-windows-v0.2.0-win64.msi`).
+To roll back cleanly to the stock NVIDIA driver at any time, simply uninstall **`nvdriver-windows`** from **Windows Settings → Apps** (or run `msiexec /x nvdriver-windows-v0.3.0-win64.msi`).
 
 ### Option B — Portable Zip & PowerShell Installer
 
-1. Download and extract **`nvdriver-windows-v0.2.0-win64.zip`** from [GitHub Releases](https://github.com/nvdriver/nvdriver-windows/releases).
+1. Download and extract **`nvdriver-windows-v0.3.0-win64.zip`** from [GitHub Releases](https://github.com/nvdriver/nvdriver-windows/releases).
 2. Open **PowerShell as Administrator** in the extracted folder and run:
    ```powershell
    .\install_driver.ps1
@@ -59,6 +81,10 @@ cd nvdriver-windows
 .\tools\install_driver.ps1 -BuildFromSource
 ```
 
+In a disposable Windows test VM, the source installer stages local UMD data in a private temporary directory. When the installed NVIDIA driver uses separate NVAPI loaders, the local package includes the matching signed 32-bit and 64-bit implementations from the same DriverStore directory. Keep this package on that machine. The default `tools/package_driver.ps1` build excludes those files.
+
+After validating the SYS, run `tools/test_package_driver.ps1` to check staging and clean restaging with WDK Inf2Cat. This test does not install a driver.
+
 ---
 
 ## Live Verified RTX 5090 Workloads & Benchmarks
@@ -74,26 +100,10 @@ Measured live on **Windows 11 x64 (KVM/VFIO passthrough)** with **GeForce RTX 50
 | **NVDEC Hardware Decode** | `nvcuvid.dll` capability & decoder probe | **H.264 / HEVC / AV1** (`2x NVDEC`, up to `8192×8192`) |
 | **NVENC Hardware Encode (Unlocked)** | `nvEncodeAPI64.dll` concurrent session stress test | **10 / 10 concurrent sessions** (GeForce consumer cap bypassed) |
 | **Vulkan 1.4 & OpenGL 4.6** | `vkCreateInstance` / `vkEnumeratePhysicalDevices` & WGL probe | **Live RTX 5090 enumeration** (`physical_devices = 1`) |
-| **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · `2407 MHz` GR / `14001 MHz` MEM / `1950 MHz` Video |
-| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `808 B <= 1024 B` · `0` SIMD/FP · `FORCE_INTEGRITY` |
+| **`nvidia-smi` / NVML** | `nvidia-smi` + `nvidia-smi -q` | **`0 ERR!`** · Bus-Id `00000000:06:00.0` · clock fields include fixed defaults and cannot establish operating frequencies |
+| **Kernel Hygiene Gate** | `.\tools\validate_all.ps1` | **6 / 6 PASS** · `ntoskrnl.exe` + `HAL.dll` only · max stack `984 B <= 1024 B` · `0` SIMD/FP · `294/294` miniport tests · `104` WDDM callbacks · `FORCE_INTEGRITY` |
 
-### Head-to-Head RTX 5090 3D Gaming & Graphics Benchmarks (`nvdriver_wddm.sys` vs. Stock `nvlddmkm.sys`)
-
-Measured live on **Windows 11 x64 (KVM/VFIO passthrough, cross-adapter VirtIO GPU DOD display)** with **GeForce RTX 5090 (`GB202`)** running `nvdriver_wddm.sys` (`v20.0.16.2294`–`v20.0.16.2303`) vs. proprietary NVIDIA `nvlddmkm.sys` (`621.01`):
-
-| Title / Engine | API | `nvdriver_wddm.sys` (Pure Rust) | Stock `nvlddmkm.sys` (621.01) | Visual & Stability Notes |
-|---|---|---|---|---|
-| **Untitled Goose Game** (Unity) | D3D11 | **39.4 avg FPS** (`47.4` median, `41.7` 1% low, 514 frames) | 19.6 avg FPS (`31.7` median, `5.2` 1% low) | Crisp full-color render (`2.01x` stock avg, `8.02x` 1% low), 0 errors/hangs/TDRs |
-| **Togges** (Unreal Engine 4) | D3D11 | **8.0 avg FPS** (`7.0` 1% low, 117 frames) | 8.2 avg FPS (`4.1` 1% low, 92 frames) | Full-color UE4 3D (`97.6%` of stock avg, `1.71x` 1% low), 0 errors |
-| **Unigine Heaven 4.0** (Unigine) | D3D11 | **Live 3D fullscreen** (1280x800, tessellation + lighting + DoF) | Reference | Crisp tessellated cobblestone village, airship & shadows, 0 errors/hangs |
-| **Wobbly Life** (Unity) | D3D11 | **Live fullscreen** (1280x800, animated snow & scene) | Reference | Smooth fullscreen hardware render, 0 errors/hangs |
-| **3DMark Solar Bay** (Vulkan RT) | Vulkan 1.4 | **155–160 FPS** in GDDR7 VRAM (`3.21 FPS` pre-VRAM fix, `statusCode: SUCCESS`, 5,766–63,799 GPU submits) | 8.18–9.0 FPS (cross-adapter capped) | `NVGL` VRAM Segment 1 routing yields 50x speedup; cross-adapter Vulkan swapchain present WIP |
-| **Cyberpunk 2077** (REDengine 4) | D3D12 | Launches cleanly; 0 BSODs; Node 0/1/2 clean; **2,050+ Node 3 TSG dispatches** (35s runtime) | Full benchmark | Stock Primary->Sibling `tsg_sync_va` barrier & Node 2 paging queue fix landed; late D3D12 TDR WIP |
-
-<p align="center">
-  <img src="assets/gaming_montage.png" width="100%" alt="4-panel live 3D montage on RTX 5090 running pure-Rust nvdriver_wddm.sys: Unigine Heaven 4.0, Togges, Wobbly Life, and Untitled Goose Game" />
-</p>
-<p align="center"><em>4-panel live screenshot montage captured directly on GeForce RTX 5090 running pure-Rust <code>nvdriver_wddm.sys</code>: Unigine Heaven 4.0 (Unigine D3D11), Togges (Unreal Engine 4 D3D11), Wobbly Life (Unity D3D11), and Untitled Goose Game (Unity D3D11).</em></p>
+> Historical benchmarks, early bring-up baselines, and the full behavioral parity audit live in [perf/scoreboard.md](perf/scoreboard.md), [perf/optimization_status.md](perf/optimization_status.md), and [parity.md](parity.md).
 
 ---
 

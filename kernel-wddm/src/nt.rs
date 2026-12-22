@@ -12,10 +12,24 @@ pub type Pvoid = *mut c_void;
 pub type KSpinLock = usize;
 pub type Kirql = u8;
 
+/// WDK x64 KLOCK_QUEUE_HANDLE. The kernel holds a pointer to this
+/// stack slot for the entire period that a queued lock is owned.
+#[repr(C)]
+pub struct KLockQueueHandle {
+    pub next: Pvoid,
+    pub lock: *mut KSpinLock,
+    pub old_irql: Kirql,
+}
+const _: () = {
+    assert!(core::mem::size_of::<KLockQueueHandle>() == 0x18);
+    assert!(offset_of!(KLockQueueHandle, old_irql) == 0x10);
+};
+
 pub const PASSIVE_LEVEL: Kirql = 0;
 pub const APC_LEVEL: Kirql = 1;
 pub const DISPATCH_LEVEL: Kirql = 2;
 
+pub const POOL_FLAG_PAGED: u64 = 0x100;
 pub const POOL_FLAG_NON_PAGED: u64 = 0x0000_0000_0000_0040;
 pub const PAGE_READWRITE: u32 = 0x04;
 pub const PAGE_NOCACHE: u32 = 0x200;
@@ -26,12 +40,14 @@ pub const MM_CACHED: u32 = 1;
 pub const MM_WRITE_COMBINED: u32 = 2;
 
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+pub const OBJ_OPENIF: u32 = 0x80;
 pub const OBJ_KERNEL_HANDLE: u32 = 0x0000_0200;
 pub const GENERIC_READ: u32 = 0x8000_0000;
 pub const GENERIC_WRITE: u32 = 0x4000_0000;
 pub const FILE_SHARE_READ: u32 = 0x0000_0001;
 pub const FILE_OPEN: u32 = 0x0000_0001;
 pub const FILE_OVERWRITE_IF: u32 = 0x0000_0005;
+pub const FILE_SYNCHRONOUS_IO_ALERT: u32 = 0x10;
 pub const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
@@ -52,13 +68,6 @@ pub const SL_INVOKE_ON_ERROR: u8 = 0x80;
 pub const STATUS_PENDING: NtStatusRaw = 0x0000_0103;
 pub const STATUS_MORE_PROCESSING_REQUIRED: NtStatusRaw = 0xC000_0016u32 as NtStatusRaw;
 pub const STATUS_NOT_SUPPORTED_RAW: NtStatusRaw = 0xC000_00BBu32 as NtStatusRaw;
-
-/// `GUID_DEVICE_RESET_INTERFACE_STANDARD` (`{649fdf26-3bc0-4813-ad24-7e0c1eda3fa3}`, WDK `wdmguid.h`,
-/// verified present in Windows 11 `pci.sys`).
-pub const GUID_DEVICE_RESET_INTERFACE_STANDARD: [u8; 16] = [
-    0x26, 0xdf, 0x9f, 0x64, 0xc0, 0x3b, 0x13, 0x48, 0xad, 0x24, 0x7e, 0x0c, 0x1e, 0xda, 0x3f, 0xa3,
-];
-
 pub const IO_NO_INCREMENT: i8 = 0;
 
 /// `DbgPrintEx` component ID for IHV video drivers (`DPFLTR_IHVVIDEO_ID = 101`).
@@ -83,6 +92,13 @@ pub struct UnicodeString {
     pub buffer: *mut u16,
 }
 
+#[repr(C)]
+pub struct AnsiString {
+    pub length: u16,
+    pub maximum_length: u16,
+    pub buffer: *mut core::ffi::c_char,
+}
+
 impl UnicodeString {
     pub const fn empty() -> Self {
         Self {
@@ -92,6 +108,24 @@ impl UnicodeString {
         }
     }
 }
+
+/// RTL_OSVERSIONINFOEXW, returned by RtlGetVersion at PASSIVE_LEVEL.
+/// Only the major version and build are consumed by the key selector.
+#[repr(C)]
+pub struct OsVersionInfoEx {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub build: u32,
+    pub platform: u32,
+    pub service_pack: [u16; 128],
+    pub service_pack_major: u16,
+    pub service_pack_minor: u16,
+    pub suite_mask: u16,
+    pub product_type: u8,
+    pub reserved: u8,
+}
+const _: () = assert!(core::mem::size_of::<OsVersionInfoEx>() == 0x11c);
 
 #[repr(C)]
 pub struct ObjectAttributes {
@@ -145,7 +179,9 @@ pub const DO_DEVICE_INITIALIZING: u32 = 0x0000_0080;
 
 #[repr(C)]
 pub struct DeviceObject {
-    pub _header_00_30: [u8; 0x30],
+    pub _header_00_08: [u8; 8],
+    pub driver_object: *mut DriverObject,
+    pub _mid_10_30: [u8; 0x20],
     pub flags: u32,
     pub _mid_34_48: [u8; 0x14],
     pub device_type: u32,
@@ -198,44 +234,6 @@ pub struct IoStackLocationQueryInterface {
     pub context: Pvoid,
 }
 
-/// WDK `DEVICE_BUS_SPECIFIC_RESET_INFO` (`wdm.h` line 40451, `24` bytes on x64).
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DeviceBusSpecificResetInfo {
-    pub bus_type_guid: [u8; 16],
-    pub reset_type_supported: u64,
-}
-
-/// WDK `DEVICE_RESET_INTERFACE_STANDARD` Version 2 (`wdm.h` line 40529, `72` bytes on x64).
-#[repr(C)]
-pub struct DeviceResetInterfaceStandardV2 {
-    pub size: u16,
-    pub version: u16,
-    pub _pad0: u32,
-    pub context: Pvoid,
-    pub interface_reference: Option<unsafe extern "system" fn(Pvoid)>,
-    pub interface_dereference: Option<unsafe extern "system" fn(Pvoid)>,
-    pub device_reset: Option<unsafe extern "system" fn(Pvoid, u32, u32, Pvoid) -> NtStatusRaw>,
-    pub supported_reset_types: u32,
-    pub _pad1: u32,
-    pub reserved: Pvoid,
-    pub query_bus_specific_reset_info: Option<
-        unsafe extern "system" fn(Pvoid, *mut u32, *mut DeviceBusSpecificResetInfo) -> NtStatusRaw,
-    >,
-    pub device_bus_specific_reset: Option<
-        unsafe extern "system" fn(Pvoid, *const [u8; 16], u64, *mut u64, Pvoid) -> NtStatusRaw,
-    >,
-}
-
-/// WDK `FUNCTION_LEVEL_DEVICE_RESET_PARAMETERS` (`wdm.h` line 40429, `24` bytes on x64).
-#[repr(C)]
-pub struct FunctionLevelDeviceResetParameters {
-    pub size: u32,
-    pub _pad: u32,
-    pub device_reset_completion: Option<unsafe extern "system" fn(NtStatusRaw, Pvoid)>,
-    pub completion_context: Pvoid,
-}
-
 /// Windows x64 `IRP` subset with exact `SystemBuffer` (`+0x18`), `IoStatus` (`+0x30`),
 /// and `CurrentStackLocation` (`+0xb8`, verified in `nvlddmkm.sys` `0x141996c7f`, `0x141997f72`).
 #[repr(C)]
@@ -244,7 +242,8 @@ pub struct Irp {
     pub system_buffer: Pvoid,
     pub _mid_20_30: [u8; 0x10],
     pub io_status: IoStatusBlock,
-    pub _mid_40_b8: [u8; 0x78],
+    pub requestor_mode: i8,
+    pub _mid_41_b8: [u8; 0x77],
     pub current_stack_location: *mut IoStackLocation,
 }
 
@@ -263,11 +262,9 @@ const _: () = {
     assert!(offset_of!(IoStackLocationQueryInterface, interface_type) == 0x08);
     assert!(offset_of!(IoStackLocationQueryInterface, interface) == 0x18);
     assert!(offset_of!(IoStackLocationQueryInterface, completion_routine) == 0x38);
-    assert!(core::mem::size_of::<DeviceBusSpecificResetInfo>() == 0x18);
-    assert!(core::mem::size_of::<DeviceResetInterfaceStandardV2>() == 0x48);
-    assert!(core::mem::size_of::<FunctionLevelDeviceResetParameters>() == 0x18);
     assert!(offset_of!(Irp, system_buffer) == 0x18);
     assert!(offset_of!(Irp, io_status) == 0x30);
+    assert!(offset_of!(Irp, requestor_mode) == 0x40);
     assert!(offset_of!(Irp, current_stack_location) == 0xB8);
 };
 
@@ -325,13 +322,28 @@ const _: () = {
     assert!(offset_of!(CmResourceList, list) == 0x04);
 };
 
-#[link(name = "ntoskrnl")]
+#[cfg_attr(not(test), link(name = "ntoskrnl"))]
 unsafe extern "system" {
+    pub fn KeQueryActiveProcessorCountEx(group_number: u16) -> u32;
     pub fn ExAllocatePool2(flags: u64, number_of_bytes: usize, tag: u32) -> Pvoid;
     pub fn ExFreePoolWithTag(p: Pvoid, tag: u32);
 
+    pub fn RtlCmDecodeMemIoResource(
+        desc: *const CmPartialResourceDescriptor,
+        start: *mut u64,
+    ) -> u64;
+    pub fn MmMapIoSpace(physical_address: u64, number_of_bytes: usize, cache_type: u32) -> Pvoid;
     pub fn MmMapIoSpaceEx(physical_address: u64, number_of_bytes: usize, protect: u32) -> Pvoid;
     pub fn MmUnmapIoSpace(base_address: Pvoid, number_of_bytes: usize);
+    pub fn MmMapLockedPagesSpecifyCache(
+        mdl: Pvoid,
+        mode: i8,
+        cache: u32,
+        requested: Pvoid,
+        bugcheck: u32,
+        priority: u32,
+    ) -> Pvoid;
+    pub fn MmUnmapLockedPages(address: Pvoid, mdl: Pvoid);
 
     pub fn MmAllocateContiguousMemorySpecifyCache(
         number_of_bytes: usize,
@@ -355,6 +367,30 @@ unsafe extern "system" {
         device_object: *mut *mut DeviceObject,
     ) -> NtStatusRaw;
 
+    pub fn IoGetDeviceProperty(
+        pdo: *mut DeviceObject,
+        property: u32,
+        size: u32,
+        buffer: Pvoid,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn IoGetDeviceAttachmentBaseRef(device: *mut DeviceObject) -> *mut DeviceObject;
+    pub fn IoEnumerateDeviceObjectList(
+        driver: *mut DriverObject,
+        devices: *mut *mut DeviceObject,
+        bytes: u32,
+        actual: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn IoGetAttachedDeviceReference(pdo: *mut DeviceObject) -> *mut DeviceObject;
+    pub fn IoBuildSynchronousFsdRequest(
+        major: u32,
+        device: *mut DeviceObject,
+        buffer: Pvoid,
+        length: u32,
+        offset: *const i64,
+        event: *mut KEvent,
+        status: *mut IoStatusBlock,
+    ) -> *mut Irp;
     pub fn IoBuildDeviceIoControlRequest(
         io_control_code: u32,
         device_object: *mut DeviceObject,
@@ -404,13 +440,21 @@ unsafe extern "system" {
     pub fn IoDeleteSymbolicLink(symbolic_link_name: *const UnicodeString) -> NtStatusRaw;
 
     pub fn KeInitializeSpinLock(spin_lock: *mut KSpinLock);
+    pub fn KeAcquireInStackQueuedSpinLock(lock: *mut KSpinLock, handle: *mut KLockQueueHandle);
+    pub fn KeReleaseInStackQueuedSpinLock(handle: *mut KLockQueueHandle);
     pub fn KeAcquireSpinLockRaiseToDpc(spin_lock: *mut KSpinLock) -> Kirql;
     pub fn KeReleaseSpinLock(spin_lock: *mut KSpinLock, new_irql: Kirql);
     pub fn KeAcquireSpinLockAtDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeReleaseSpinLockFromDpcLevel(spin_lock: *mut KSpinLock);
     pub fn KeGetCurrentIrql() -> Kirql;
+    pub fn KfRaiseIrql(new_irql: Kirql) -> Kirql;
+    pub fn KeLowerIrql(previous: Kirql);
+    pub fn PsGetCurrentProcessId() -> Handle;
 
+    pub fn KeInitializeMutex(mutex: Pvoid, level: u32);
+    pub fn KeReleaseMutex(mutex: Pvoid, wait: u8) -> i32;
     pub fn KeInitializeEvent(event: *mut KEvent, event_type: u32, state: u8);
+    pub fn KeClearEvent(event: *mut KEvent);
     pub fn KeSetEvent(event: *mut KEvent, increment: i32, wait: u8) -> i32;
     pub fn KeWaitForSingleObject(
         object: Pvoid,
@@ -433,6 +477,23 @@ unsafe extern "system" {
         param3: usize,
         param4: usize,
     ) -> !;
+
+    pub fn IoQueryFullDriverPath(
+        driver: *mut DriverObject,
+        name: *mut UnicodeString,
+    ) -> NtStatusRaw;
+    pub fn RtlInitAnsiString(dest: *mut AnsiString, source: *const core::ffi::c_char);
+    pub fn RtlAnsiStringToUnicodeString(
+        dest: *mut UnicodeString,
+        source: *const AnsiString,
+        allocate: u8,
+    ) -> NtStatusRaw;
+    pub fn RtlCopyUnicodeString(dest: *mut UnicodeString, source: *const UnicodeString);
+    pub fn RtlAppendUnicodeStringToString(
+        dest: *mut UnicodeString,
+        source: *const UnicodeString,
+    ) -> NtStatusRaw;
+    pub fn RtlFreeUnicodeString(name: *mut UnicodeString);
 
     pub fn RtlInitUnicodeString(dest: *mut UnicodeString, source: *const u16);
 
@@ -482,6 +543,46 @@ unsafe extern "system" {
         key: *const u32,
     ) -> NtStatusRaw;
 
+    /// WDK wdm.h, PASSIVE_LEVEL in system thread context.
+    pub fn IoOpenDeviceRegistryKey(
+        pdo: *mut DeviceObject,
+        key_type: u32,
+        access: u32,
+        key: *mut Handle,
+    ) -> NtStatusRaw;
+    pub fn IoOpenDriverRegistryKey(
+        driver_object: *mut DriverObject,
+        key_type: u32,
+        access: u32,
+        flags: u32,
+        key: *mut Handle,
+    ) -> NtStatusRaw;
+    pub fn ZwOpenKey(key: *mut Handle, access: u32, attrs: *const ObjectAttributes) -> NtStatusRaw;
+    pub fn ZwQueryKey(
+        key: Handle,
+        class: u32,
+        buffer: Pvoid,
+        size: u32,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn ZwEnumerateValueKey(
+        key: Handle,
+        index: u32,
+        class: u32,
+        buffer: Pvoid,
+        size: u32,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn ZwQueryValueKey(
+        key: Handle,
+        name: *const UnicodeString,
+        class: u32,
+        data: Pvoid,
+        size: u32,
+        used: *mut u32,
+    ) -> NtStatusRaw;
+    pub fn RtlGetVersion(version: *mut OsVersionInfoEx) -> NtStatusRaw;
+
     pub fn ZwClose(handle: Handle) -> NtStatusRaw;
 
     pub fn PsCreateSystemThread(
@@ -496,17 +597,21 @@ unsafe extern "system" {
 
     pub fn PsTerminateSystemThread(exit_status: NtStatusRaw) -> NtStatusRaw;
 
-    pub fn ObReferenceObjectByHandle(
-        handle: Handle,
-        desired_access: u32,
-        object_type: Pvoid,
-        access_mode: i8,
-        object: *mut Pvoid,
-        handle_information: Pvoid,
+    pub fn PsGetCurrentThread() -> Pvoid;
+    pub fn KeReadStateEvent(event: *mut KEvent) -> i32;
+    pub fn KeWaitForMultipleObjects(
+        count: u32,
+        objects: *mut Pvoid,
+        wait_type: u32,
+        reason: u32,
+        mode: i8,
+        alertable: u8,
+        timeout: *const i64,
+        wait_blocks: Pvoid,
     ) -> NtStatusRaw;
 }
 
-#[link(name = "ntoskrnl")]
+#[cfg_attr(not(test), link(name = "ntoskrnl"))]
 unsafe extern "C" {
     pub fn DbgPrintEx(component_id: u32, level: u32, format: *const u8, ...) -> NtStatusRaw;
 }
@@ -586,7 +691,7 @@ pub unsafe fn copy_to_user(user_va: u64, src: &[u8]) -> bool {
     st >= 0 && copied == src.len()
 }
 
-#[link(name = "hal")]
+#[cfg_attr(not(test), link(name = "hal"))]
 unsafe extern "system" {
     pub fn KeStallExecutionProcessor(microseconds: u32);
     pub fn KeQueryPerformanceCounter(performance_frequency: *mut i64) -> i64;
