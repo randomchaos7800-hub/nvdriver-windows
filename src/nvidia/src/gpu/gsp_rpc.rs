@@ -7,6 +7,13 @@
 
 use nv_win_abi::NvStatus;
 
+#[path = "gsp_init.rs"]
+mod gsp_init;
+#[path = "gsp_interfaces.rs"]
+mod gsp_interfaces;
+pub use gsp_init::{InitEffect, R620StaticConfig};
+pub use gsp_interfaces::R620Interfaces;
+
 /// `rpc_message_header_v` byte size (`0x20`).
 pub const RPC_HEADER_BYTES: usize = 0x20;
 /// `header_version` (`3 << 24`).
@@ -126,7 +133,51 @@ pub const RM_ALLOC_HEADER_BYTES: usize = 0x20;
 /// Fixed payload byte size of `FREE` (`func::FREE = 0x0a`).
 pub const FREE_PAYLOAD_BYTES: usize = 0x10;
 
-/// Exact 40-byte `rpc_gsp_rm_control_v03_00` header (`nvdriver` `[A]`).
+/// 621.01 1402c0d20, 1400f4700 and 1401125b0. Resolve the public
+/// class by the high WORD, then the full command in its export map.
+/// These are all matches with method bit 800h, including inherited
+/// classes. A missing export starts with zero metadata.
+pub const fn control_request_flags(cmd: u32, effective_flags: u32) -> u32 {
+    let returns_on_error = matches!(
+        cmd,
+        0x0000_0607
+            | 0x0073_0108
+            | 0x0073_1341
+            | 0x0073_1343
+            | 0x0073_137d
+            | 0x0073_1383
+            | 0x00f8_0103
+            | 0x00f8_0104
+            | 0x00fe_0101
+            | 0x2080_1238
+            | 0x2080_f313
+            | 0xa082_0129
+            | 0xa084_0105
+    );
+    (returns_on_error as u32) | ((effective_flags & 4) >> 1)
+}
+
+/// 1402e3e24..86 and 1402e440b..43c. Only the ordinary single
+/// record route preserves the special result ff100009h.
+pub const fn rpc_status(raw: u32, fragmented: bool) -> NvStatus {
+    if raw >= 0xff00_0000 && (fragmented || raw != 0xff10_0009) {
+        NvStatus(0xffff)
+    } else {
+        NvStatus(raw)
+    }
+}
+
+/// Convert an error from the provider send call, independently of
+/// RPC result or returned method status (1402e398c, 1402e4157).
+pub const fn send_status(status: NvStatus) -> NvStatus {
+    if status.0 == 3 {
+        NvStatus(0xffff)
+    } else {
+        status
+    }
+}
+
+/// Fixed body prefix at RPC offset 20h (1402fdb04..b47).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RmControlHeader {
     pub client: u32,
@@ -134,9 +185,29 @@ pub struct RmControlHeader {
     pub cmd: u32,
     pub status: u32,
     pub params_size: u32,
+    pub flags: u32,
+    pub metadata: [u32; 2],
 }
 
 impl RmControlHeader {
+    pub const fn request(
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params_size: u32,
+        effective_flags: u32,
+    ) -> Self {
+        Self {
+            client,
+            object,
+            cmd,
+            status: 0,
+            params_size,
+            flags: control_request_flags(cmd, effective_flags),
+            metadata: [0; 2],
+        }
+    }
+
     pub fn encode(&self, params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
         let total = RM_CONTROL_HEADER_BYTES
             .checked_add(params.len())
@@ -144,38 +215,77 @@ impl RmControlHeader {
         if out.len() < total || self.params_size as usize != params.len() {
             return Err(Error::BufferTooSmall);
         }
-        for b in &mut out[..RM_CONTROL_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
+        let words = [
+            self.client,
+            self.object,
+            self.cmd,
+            self.status,
+            self.params_size,
+            self.flags,
+            self.metadata[0],
+            self.metadata[1],
+            0,
+            0,
+        ];
+        for (field, value) in out[..RM_CONTROL_HEADER_BYTES]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(words)
+        {
+            field.copy_from_slice(&value.to_le_bytes());
         }
-        out[0x00..0x04].copy_from_slice(&self.client.to_le_bytes());
-        out[0x04..0x08].copy_from_slice(&self.object.to_le_bytes());
-        out[0x08..0x0c].copy_from_slice(&self.cmd.to_le_bytes());
-        out[0x0c..0x10].copy_from_slice(&self.status.to_le_bytes());
-        out[0x10..0x14].copy_from_slice(&self.params_size.to_le_bytes());
         out[RM_CONTROL_HEADER_BYTES..total].copy_from_slice(params);
         Ok(total)
     }
 
-    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+    /// Separate physical bounds from the returned length. A flat
+    /// control and a converted parameter block have different owners.
+    pub fn read_prefix(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() < RM_CONTROL_HEADER_BYTES {
             return Err(Error::BufferTooSmall);
         }
         let rd =
             |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-        let hdr = Self {
-            client: rd(0x00),
-            object: rd(0x04),
-            cmd: rd(0x08),
-            status: rd(0x0c),
-            params_size: rd(0x10),
-        };
-        let total = RM_CONTROL_HEADER_BYTES
-            .checked_add(hdr.params_size as usize)
+        Ok(Self {
+            client: rd(0),
+            object: rd(4),
+            cmd: rd(8),
+            status: rd(12),
+            params_size: rd(16),
+            flags: rd(20),
+            metadata: [rd(24), rd(28)],
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), Error> {
+        let header = Self::read_prefix(bytes)?;
+        let n = header.params_size as usize;
+        let params = bytes[RM_CONTROL_HEADER_BYTES..]
+            .get(..n)
             .ok_or(Error::BadLength)?;
-        if total > bytes.len() {
-            return Err(Error::BadLength);
+        Ok((header, params))
+    }
+
+    /// 1402fdc3b..cc7. Apply to a complete, untransformed reply
+    /// only. No partial writes on short input. The returned size is
+    /// used by the converted route, not by the flat copy.
+    pub fn finish_flat(
+        transport: NvStatus,
+        body: &[u8],
+        out: &mut [u8],
+    ) -> Result<NvStatus, Error> {
+        if transport.0 != 0 {
+            return Ok(transport);
         }
-        Ok((hdr, &bytes[RM_CONTROL_HEADER_BYTES..total]))
+        let result = Self::read_prefix(body)?;
+        if result.status == 0 || result.flags & 1 != 0 {
+            let data = body[RM_CONTROL_HEADER_BYTES..]
+                .get(..out.len())
+                .ok_or(Error::BufferTooSmall)?;
+            out.copy_from_slice(data);
+        }
+        Ok(NvStatus(result.status))
     }
 }
 
@@ -332,6 +442,7 @@ impl BootPhase {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    InvalidArgument,
     BufferTooSmall,
     BadVersion,
     BadSignature,
@@ -354,17 +465,55 @@ pub struct RpcHeader {
     pub cpu_rm_gfid: u32,
 }
 
+/// Valid prefix of the R620 RC_TRIGGERED v17_02 event. These are not
+/// reply fields. MMU_FAULT_QUEUED has a different layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RecoveryEvent {
+    pub engine: u32,
+    pub channel: u32,
+    pub exception: u32,
+    pub address: u64,
+    pub fault_type: u32,
+}
+
+impl RecoveryEvent {
+    pub fn decode(header: &RpcHeader, body: &[u8]) -> Result<Option<Self>, Error> {
+        if header.function != event::RC_TRIGGERED {
+            return Ok(None);
+        }
+        let n = header.length as usize;
+        if n > body.len() || n < RPC_HEADER_BYTES + 40 {
+            return Err(Error::BadLength);
+        }
+        let payload = &body[RPC_HEADER_BYTES..n];
+        let read =
+            |i| u32::from_le_bytes([payload[i], payload[i + 1], payload[i + 2], payload[i + 3]]);
+        Ok(Some(Self {
+            engine: read(0),
+            channel: read(4),
+            exception: read(16),
+            address: u64::from(read(28)) | u64::from(read(32)) << 32,
+            fault_type: read(36),
+        }))
+    }
+}
+
 impl RpcHeader {
     pub const fn request(function: u32, payload_bytes: u32, sequence: u32, gfid: u32) -> Self {
+        // 140648dba versus 1402e4020. The continuation starts
+        // with a cleared 20h-byte header. The 1401b3550 provider
+        // assigns the sequence independently for every fragment.
+        let continuation = function == func::CONTINUATION_RECORD;
+        let result = if continuation { 0 } else { RPC_RESULT_SENTINEL };
         Self {
             header_version: RPC_HEADER_VERSION,
             signature: RPC_SIGNATURE,
             length: payload_bytes.saturating_add(RPC_HEADER_BYTES as u32),
             function,
-            rpc_result: RPC_RESULT_SENTINEL,
-            rpc_result_private: RPC_RESULT_SENTINEL,
+            rpc_result: result,
+            rpc_result_private: result,
             sequence,
-            cpu_rm_gfid: gfid,
+            cpu_rm_gfid: if continuation { 0 } else { gfid },
         }
     }
 
@@ -552,36 +701,22 @@ pub fn pack_message_620(
     Ok((total, elem_count))
 }
 
-/// Packs one R620 MCTP+NVDM RPC frame where `rpc.length` may exceed `RPC_HEADER_BYTES + chunk.len()`
-/// for the primary frame of a multi-record `CONTINUATION_RECORD` (`0x47`) transfer.
+/// 1402e3f9a. Both the outer transport and inner RPC lengths
+/// describe this fragment, including the first of several records.
 pub fn pack_rpc_chunk_620(
     frame: &mut [u8],
     nvdm_type: u8,
     rpc: &RpcHeader,
     chunk: &[u8],
 ) -> Result<(usize, u32), Error> {
-    let chunk_rpc_len = RPC_HEADER_BYTES
-        .checked_add(chunk.len())
-        .ok_or(Error::BadLength)?;
-    if chunk_rpc_len > RPC_MAX_LENGTH_620 {
+    if chunk.len() > RPC_MAX_LENGTH_620 - RPC_HEADER_BYTES {
         return Err(Error::BadLength);
     }
-    let total = MSG_ELEM_HDR_620_NO_ENC
-        .checked_add(chunk_rpc_len)
-        .ok_or(Error::BadLength)?;
-    let elem_count = total.div_ceil(MSG_PAGE_BYTES) as u32;
-    if frame.len() < total {
-        return Err(Error::BufferTooSmall);
-    }
-    frame[..MSG_ELEM_HDR_620_NO_ENC].fill(0);
-    frame[0x00..0x04].copy_from_slice(&MCTP_MAGIC.to_le_bytes());
-    frame[0x04..0x08].copy_from_slice(&(total as u32).to_le_bytes());
-    frame[0x08..0x0c].copy_from_slice(&mctp_create_transport_header(1, 1, 0, 0, 0).to_le_bytes());
-    frame[0x0c..0x10].copy_from_slice(&mctp_create_nvdm_header(nvdm_type).to_le_bytes());
-    frame[0x10..0x14].copy_from_slice(&(chunk_rpc_len as u32).to_le_bytes());
-    rpc.encode(&mut frame[MSG_ELEM_HDR_620_NO_ENC..MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES])?;
-    frame[MSG_ELEM_HDR_620_NO_ENC + RPC_HEADER_BYTES..total].copy_from_slice(chunk);
-    Ok((total, elem_count))
+    let part = RpcHeader {
+        length: (RPC_HEADER_BYTES + chunk.len()) as u32,
+        ..*rpc
+    };
+    pack_message_620(frame, nvdm_type, &part, chunk, false, None)
 }
 
 /// Packs an R620 MCTP+NVDM `NVDM_TYPE_GMCAPI` (`0x26`) command frame (`0x18` MCTP header +
@@ -615,105 +750,59 @@ pub fn pack_gmcapi_620(
     Ok((total, elem_count))
 }
 
-/// Validates an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` envelope and returns `(nvdm_type, nvdm_payload)`.
-/// Works for both `NVDM_TYPE_RM_RPC` (`0x25`) and `NVDM_TYPE_GMCAPI` (`0x26`).
-pub fn unpack_raw_620(frame: &[u8], encrypted: bool) -> Result<(u8, &[u8]), Error> {
-    let hdr_bytes = if encrypted {
-        MSG_ELEM_HDR_620_WITH_ENC
-    } else {
-        MSG_ELEM_HDR_620_NO_ENC
-    };
-    if frame.len() < hdr_bytes {
+/// Version and vendor precede magic and the SEEN decision (140647d19).
+pub(super) fn transport_type(frame: &[u8]) -> Result<(u8, bool), Error> {
+    if frame.len() < 16 {
         return Err(Error::BufferTooSmall);
     }
-    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-    if magic == MCTP_MAGIC_SEEN {
-        return Err(Error::StaleMessage);
-    }
-    if magic != MCTP_MAGIC {
-        return Err(Error::BadSignature);
-    }
-    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
-    if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
+    if mctp_header_version(rd_u32(frame, 8)) != MCTP_HEADER_VERSION_1 as u8 {
         return Err(Error::BadVersion);
     }
-    if nvdm_header_vendor_id(nvdm_hdr) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
+    let nvdm = rd_u32(frame, 12);
+    if nvdm_header_vendor_id(nvdm) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
         return Err(Error::BadSignature);
     }
-    if mctp_payload_size < hdr_bytes || mctp_payload_size > frame.len() {
-        return Err(Error::BadLength);
-    }
-    let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
-    let nvdm_size = u32::from_le_bytes([
-        frame[nvdm_size_off],
-        frame[nvdm_size_off + 1],
-        frame[nvdm_size_off + 2],
-        frame[nvdm_size_off + 3],
-    ]) as usize;
-    let end = hdr_bytes.checked_add(nvdm_size).ok_or(Error::BadLength)?;
-    if end > frame.len() {
-        return Err(Error::BadLength);
-    }
-    Ok((nvdm_header_type(nvdm_hdr), &frame[hdr_bytes..end]))
+    let seen = match rd_u32(frame, 0) {
+        MCTP_MAGIC => false,
+        MCTP_MAGIC_SEEN => true,
+        _ => return Err(Error::BadSignature),
+    };
+    Ok((nvdm_header_type(nvdm), seen))
 }
 
-/// Validates and unpacks an R620 MCTP+NVDM `GSP_MSG_QUEUE_ELEMENT` frame.
-pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeader, &[u8]), Error> {
-    let hdr_bytes = if encrypted {
+/// Validate the physical MCTP and NVDM spans. An RPC continuation may
+/// declare a logical length larger than this one physical record.
+pub fn unpack_raw_620(frame: &[u8], encrypted: bool) -> Result<(u8, &[u8]), Error> {
+    let hdr = if encrypted {
         MSG_ELEM_HDR_620_WITH_ENC
     } else {
         MSG_ELEM_HDR_620_NO_ENC
     };
-    if frame.len() < hdr_bytes + RPC_HEADER_BYTES {
+    if frame.len() < hdr {
         return Err(Error::BufferTooSmall);
     }
-    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
-    if magic == MCTP_MAGIC_SEEN {
+    let outer = rd_u32(frame, 4) as usize;
+    if !(hdr..=MSG_ELEM_MAX_BYTES.min(frame.len())).contains(&outer) {
+        return Err(Error::BadLength);
+    }
+    let (kind, seen) = transport_type(frame)?;
+    if seen {
         return Err(Error::StaleMessage);
     }
-    if magic != MCTP_MAGIC {
-        return Err(Error::BadSignature);
-    }
-    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
-    if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
-        return Err(Error::BadVersion);
-    }
-    if nvdm_header_vendor_id(nvdm_hdr) != MCTP_MSG_HEADER_VENDOR_ID_NV as u16 {
-        return Err(Error::BadSignature);
-    }
-    if mctp_payload_size < hdr_bytes || mctp_payload_size > frame.len() {
-        return Err(Error::BadLength);
-    }
-    let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
-    let nvdm_size = u32::from_le_bytes([
-        frame[nvdm_size_off],
-        frame[nvdm_size_off + 1],
-        frame[nvdm_size_off + 2],
-        frame[nvdm_size_off + 3],
-    ]) as usize;
-    let rpc = RpcHeader::decode(&frame[hdr_bytes..])?;
-    let rpc_len = rpc.length as usize;
-    let rpc_max = if encrypted {
-        RPC_MAX_LENGTH_620_ENCRYPTED
-    } else {
-        RPC_MAX_LENGTH_620
-    };
-    if !(RPC_HEADER_BYTES..=rpc_max).contains(&rpc_len) || rpc_len > nvdm_size {
-        return Err(Error::BadLength);
-    }
-    let total = hdr_bytes.checked_add(rpc_len).ok_or(Error::BadLength)?;
-    if total > frame.len() {
-        return Err(Error::BadLength);
-    }
-    Ok((
-        nvdm_header_type(nvdm_hdr),
-        rpc,
-        &frame[hdr_bytes + RPC_HEADER_BYTES..total],
-    ))
+    let size = rd_u32(frame, hdr - 8) as usize;
+    let body = frame[hdr..outer].get(..size).ok_or(Error::BadLength)?;
+    Ok((kind, body))
+}
+
+/// Decode a self-contained RPC. Use unpack_raw_620 for primary records
+/// carrying a logical length that spans more than one physical message.
+pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeader, &[u8]), Error> {
+    let (kind, body) = unpack_raw_620(frame, encrypted)?;
+    let rpc = RpcHeader::decode(body)?;
+    let payload = body
+        .get(RPC_HEADER_BYTES..rpc.length as usize)
+        .ok_or(Error::BadLength)?;
+    Ok((kind, rpc, payload))
 }
 
 /// Ring-buffer page arithmetic for one GSP-RM command or status queue.
@@ -734,13 +823,14 @@ impl QueueRing {
     }
 
     pub const fn free_pages(&self) -> u32 {
-        if self.pages <= 1 {
-            return 0;
+        match super::gsp_queue::CommandCursor::from_counters(
+            self.pages,
+            self.write_ptr,
+            self.read_ptr,
+        ) {
+            Some(cursor) => cursor.available(),
+            None => 0,
         }
-        let w = self.write_ptr % self.pages;
-        let r = self.read_ptr % self.pages;
-        let used = if w >= r { w - r } else { self.pages - r + w };
-        self.pages - 1 - used
     }
 
     pub fn reserve(&mut self, elem_pages: u32) -> Result<u32, Error> {
@@ -748,14 +838,19 @@ impl QueueRing {
             return Err(Error::QueueFull);
         }
         let start = self.write_ptr % self.pages;
-        self.write_ptr = ((start as u64 + elem_pages as u64) % self.pages as u64) as u32;
+        self.write_ptr = self.write_ptr.wrapping_add(elem_pages);
         Ok(start)
     }
 
     pub fn consume(&mut self, elem_pages: u32) {
-        if self.pages != 0 {
-            let r = self.read_ptr % self.pages;
-            self.read_ptr = ((r as u64 + elem_pages as u64) % self.pages as u64) as u32;
+        if let Some(cursor) = super::gsp_queue::MessageCursor::from_counters(
+            self.pages,
+            self.read_ptr,
+            self.write_ptr,
+        ) {
+            if elem_pages <= cursor.available() {
+                self.read_ptr = self.read_ptr.wrapping_add(elem_pages);
+            }
         }
     }
 }
@@ -872,7 +967,12 @@ impl GspSystemInfo {
     /// Encodes the R620 (`621.01` `0x1401adba0`) `GMCAPI_CMD_GSP_INIT` (`0x0001_0001`) 64-bit
     /// TLV input stream containing PCI identity, BAR0/1/2/IO addresses, BDF, bus/OS types,
     /// VA/page-size config, feature masks, and `"NVRM"` / `"621.01"` version tags.
-    pub fn encode_r620_gsp_init_tlv(&self, out: &mut [u8]) -> Result<usize, Error> {
+    pub fn encode_r620_gsp_init_tlv(
+        &self,
+        platform: super::gsp_boot::request::PlatformRecord,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let [selector, stb] = platform.words();
         let host_pg = if self.host_page_size != 0 {
             self.host_page_size as u32
         } else {
@@ -922,9 +1022,9 @@ impl GspSystemInfo {
             0x0000_0003_1000_00a0,
             0x001b_7740_001b_7740,
             0x0000_0000_01c9_c380,
-            // Tag 0x0040: hypervisor type + domain (2 x u32, verified at 621.01 0x1401ae376 -> 0x1401c4ac9)
+            // 1401AE359..390, from the same platform as Device 00800289.
             0x0000_0002_1000_0040,
-            4,
+            u64::from(selector) | (u64::from(stb) << 32),
             // Tag 0x0060: inline u32 = 0 (CPU/OS capability flags)
             0x0000_0000_0000_0060,
             // Tag 0x1000: feature flag bitmasks (4 x u64, 0x20 verified at 621.01 0x1401ae539)
@@ -1056,101 +1156,12 @@ impl GspStaticConfigInfo {
         })
     }
 
-    /// Decodes an R620 `GMCAPI_CMD_GSP_INIT` (`0x0101_0001`) 64-bit TLV response stream
-    /// (walker verified at `621.01` `0x14064a0e0`, tag table at `0x1401b35a0`) into
-    /// `GspStaticConfigInfo`.
+    /// Standalone projection for offline clients. Live sessions use their resident
+    /// [`R620StaticConfig`] so the full destination never occupies a kernel stack frame.
     pub fn decode_r620_gsp_init_tlv(bytes: &[u8]) -> Result<Self, Error> {
-        let mut out = Self::default();
-        let word_count = bytes.len() / 8;
-        let mut wi = 0usize;
-        while wi < word_count {
-            let hdr = rd_u64(bytes, wi * 8);
-            wi += 1;
-            let tag = (hdr & 0xffff) as u32;
-            let kind = ((hdr >> 28) & 0xf) as u8;
-            let hi32 = (hdr >> 32) as u32;
-            match kind {
-                0 => {
-                    // Inline u32 for `tag`.
-                    match tag {
-                        0x0ff0 => out.internal_client = hi32,
-                        0x0ff1 => out.internal_device = hi32,
-                        0x0ff2 => out.internal_subdevice = hi32,
-                        _ => {}
-                    }
-                }
-                1 => {
-                    // `hi32` contiguous u32 tags (`tag + i`).
-                    let count = hi32 as usize;
-                    let extra_words = count.saturating_mul(4).div_ceil(8);
-                    if wi + extra_words > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    let base_off = wi * 8;
-                    for i in 0..count {
-                        let v = rd_u32(bytes, base_off + i * 4);
-                        match tag.wrapping_add(i as u32) {
-                            0x0ff0 => out.internal_client = v,
-                            0x0ff1 => out.internal_device = v,
-                            0x0ff2 => out.internal_subdevice = v,
-                            _ => {}
-                        }
-                    }
-                    wi += extra_words;
-                }
-                2 => {
-                    // `hi32` contiguous u64 tags (`tag + i`).
-                    let count = hi32 as usize;
-                    if wi + count > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    let base_off = wi * 8;
-                    for i in 0..count {
-                        let v = rd_u64(bytes, base_off + i * 8);
-                        match tag.wrapping_add(i as u32) {
-                            0x1010 => out.fb_length = v,
-                            0x1020 => out.bar1_pde_base = v,
-                            0x1021 => out.bar2_pde_base = v,
-                            0x1080 => out.vmmu_segment_size = v,
-                            _ => {}
-                        }
-                    }
-                    wi += count;
-                }
-                3 => {
-                    // Byte/string blob (`hi32` bytes).
-                    let byte_len = hi32 as usize;
-                    let extra_words = byte_len.div_ceil(8);
-                    if wi + extra_words > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    let base_off = wi * 8;
-                    if tag == 0x2000 {
-                        let n = byte_len.min(out.gpu_name.len());
-                        copy_slice(&mut out.gpu_name[..n], &bytes[base_off..base_off + n]);
-                    }
-                    wi += extra_words;
-                }
-                4 => {
-                    // Single-tag u32 array (`hi32` elements).
-                    let extra_words = (hi32 as usize).saturating_mul(4).div_ceil(8);
-                    if wi + extra_words > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    wi += extra_words;
-                }
-                5 => {
-                    // Single-tag u64 array (`hi32` elements).
-                    let count = hi32 as usize;
-                    if wi + count > word_count {
-                        return Err(Error::BadLength);
-                    }
-                    wi += count;
-                }
-                _ => return Err(Error::BadVersion),
-            }
-        }
-        Ok(out)
+        let mut config = R620StaticConfig::default();
+        config.decode(bytes, |_| {})?;
+        Ok(config.info())
     }
 }
 
@@ -1409,6 +1420,8 @@ pub struct ContinuationAssembler {
     received_bytes: usize,
     received_primary: bool,
     primary_status: u32,
+    last_status: u32,
+    fragmented: bool,
 }
 
 impl ContinuationAssembler {
@@ -1420,6 +1433,8 @@ impl ContinuationAssembler {
             received_bytes: 0,
             received_primary: false,
             primary_status: RPC_RESULT_SENTINEL,
+            last_status: RPC_RESULT_SENTINEL,
+            fragmented: false,
         }
     }
 
@@ -1429,6 +1444,22 @@ impl ContinuationAssembler {
 
     pub const fn received_bytes(&self) -> usize {
         self.received_bytes
+    }
+
+    /// 1401b26de..26ee requires both keys for every record.
+    pub const fn matches(&self, header: &RpcHeader) -> bool {
+        let expected = if self.received_primary {
+            func::CONTINUATION_RECORD
+        } else {
+            self.expected_func
+        };
+        header.function == expected && header.sequence == self.expected_seq
+    }
+
+    /// 1402e440b uses the last transfer, even if an earlier fragment
+    /// carried a different result.
+    pub const fn result(&self) -> NvStatus {
+        rpc_status(self.last_status, self.fragmented)
     }
 
     pub const fn primary_status(&self) -> NvStatus {
@@ -1459,6 +1490,8 @@ impl ContinuationAssembler {
             &mut out[self.received_bytes..self.received_bytes + take],
             &payload[..take],
         );
+        self.last_status = hdr.rpc_result;
+        self.fragmented |= hdr.function == func::CONTINUATION_RECORD;
         self.received_bytes += take;
         self.expected_seq = self.expected_seq.wrapping_add(1);
         Ok(self.is_complete())
@@ -1468,6 +1501,38 @@ impl ContinuationAssembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_event_is_bounded_by_both_declared_and_received_sizes() {
+        let mut bytes = [0xa5; RPC_HEADER_BYTES + 64];
+        let mut header = RpcHeader::request(event::RC_TRIGGERED, 40, 8, 0);
+        header.encode(&mut bytes).unwrap();
+        let expected = RecoveryEvent {
+            engine: 1,
+            channel: 40,
+            exception: 31,
+            address: 0x1_0c96_1000,
+            fault_type: 2,
+        };
+        for (offset, word) in [
+            (0, 1u32),
+            (4, 40),
+            (16, 31),
+            (28, 0x0c96_1000),
+            (32, 1),
+            (36, 2),
+        ] {
+            bytes[RPC_HEADER_BYTES + offset..RPC_HEADER_BYTES + offset + 4]
+                .copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(RecoveryEvent::decode(&header, &bytes), Ok(Some(expected)));
+        for n in 0..RPC_HEADER_BYTES + 40 {
+            assert!(RecoveryEvent::decode(&header, &bytes[..n]).is_err());
+        }
+        header.length -= 1;
+        assert!(RecoveryEvent::decode(&header, &bytes).is_err());
+        header.function = event::MMU_FAULT_QUEUED;
+        assert_eq!(RecoveryEvent::decode(&header, &bytes), Ok(None));
+    }
 
     #[test]
     fn r620_mctp_nvdm_roundtrip_and_boot_phase() {
@@ -1523,7 +1588,19 @@ mod tests {
             ..GspSystemInfo::default()
         };
         let mut tlv = [0u8; 512];
-        let tlv_len = sys.encode_r620_gsp_init_tlv(&mut tlv).unwrap();
+        let platform = crate::gpu::gsp_boot::request::PlatformRecord {
+            selector: Some(3),
+            stb: 0x5689,
+        };
+        let tlv_len = sys.encode_r620_gsp_init_tlv(platform, &mut tlv).unwrap();
+        assert_eq!(
+            &tlv[28 * 8..29 * 8],
+            &0x0000_0002_1000_0040u64.to_le_bytes()
+        );
+        assert_eq!(
+            &tlv[29 * 8..30 * 8],
+            &0x0000_5689_0000_0003u64.to_le_bytes()
+        );
         assert_eq!(tlv_len, 46 * 8);
         let mut gframe = [0u8; 512];
         let ghdr = GmcApiHeader::request(gmcapi_cmd::GSP_INIT, tlv_len as u32, 0, 0xc000);
@@ -1575,6 +1652,8 @@ mod tests {
             client: 0xc200_0006,
             object: 0xabcd_2080,
             cmd: 0x2080_121b,
+            flags: 3,
+            metadata: [0x20400, 1],
             status: 0,
             params_size: 8,
         };
@@ -1621,7 +1700,7 @@ mod tests {
             0xabcd_2080
         );
 
-        // 3. pack_rpc_chunk_620 preserves total rpc.length across split continuation chunks
+        // 3. The length of the physical chunk replaces the original total.
         let rpc = RpcHeader::request(func::GSP_RM_CONTROL, 0x18000, 1, 0);
         let chunk = [0x5au8; 64];
         let mut frame = [0u8; MSG_PAGE_BYTES];
@@ -1634,7 +1713,7 @@ mod tests {
         let (nvdm_t, raw) = unpack_raw_620(&frame[..flen], false).unwrap();
         assert_eq!(nvdm_t, NVDM_TYPE_RM_RPC);
         let dec_rpc = RpcHeader::decode(raw).unwrap();
-        assert_eq!(dec_rpc.length, 0x18000 + RPC_HEADER_BYTES as u32);
+        assert_eq!(dec_rpc.length, (chunk.len() + RPC_HEADER_BYTES) as u32);
         assert_eq!(&raw[RPC_HEADER_BYTES..], &chunk);
     }
 }

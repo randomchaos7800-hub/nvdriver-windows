@@ -36,13 +36,15 @@ pub struct NvStatus(pub u32);
 impl NvStatus {
     pub const OK: Self = Self(0);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0x1a);
-    pub const INVALID_CLIENT: Self = Self(0x1d);
     pub const INVALID_ARGUMENT: Self = Self(0x1f);
     pub const INVALID_CLASS: Self = Self(0x22);
+    // 621.01 1401c4efc and 1401c4d6e translate a client lookup failure.
+    pub const INVALID_CLIENT: Self = Self(0x23);
     pub const INVALID_DATA: Self = Self(0x25);
     pub const INVALID_LOCK_STATE: Self = Self(0x2f);
     pub const INVALID_OBJECT_HANDLE: Self = Self(0x33);
-    pub const OBJECT_NOT_FOUND: Self = Self(0x39);
+    // 14027bc87 returns this for a missing object, independently of class.
+    pub const OBJECT_NOT_FOUND: Self = Self(0x57);
     pub const NOT_SUPPORTED: Self = Self(0x56);
     pub const STATE_IN_USE: Self = Self(0x63);
     pub const TIMEOUT: Self = Self(0x65);
@@ -61,6 +63,10 @@ impl NtStatus {
     pub const INVALID_PARAMETER: Self = Self(0xC000_000D_u32 as i32);
     pub const NO_SUCH_DEVICE: Self = Self(0xC000_000E_u32 as i32);
     pub const INVALID_DEVICE_REQUEST: Self = Self(0xC000_0010_u32 as i32);
+    pub const NO_MEMORY: Self = Self(0xC000_0017_u32 as i32);
+    pub const ILLEGAL_INSTRUCTION: Self = Self(0xC000_001D_u32 as i32);
+    pub const PRIVILEGED_INSTRUCTION: Self = Self(0xC000_0096_u32 as i32);
+    pub const GRAPHICS_DRIVER_MISMATCH: Self = Self(0xC01E_0009_u32 as i32);
     pub const BUFFER_TOO_SMALL: Self = Self(0xC000_0023_u32 as i32);
     pub const REVISION_MISMATCH: Self = Self(0xC000_0059_u32 as i32);
     pub const INSUFFICIENT_RESOURCES: Self = Self(0xC000_009A_u32 as i32);
@@ -73,6 +79,21 @@ impl NtStatus {
 
     pub const fn raw(self) -> i32 {
         self.0
+    }
+
+    /// Restrict the outer DxgkDdiEscape return code after RM dispatch.
+    /// 621.01 0x1418900c3..0x14189017e preserves nonnegative results
+    /// and five specific failures. This does not alter the payload status.
+    pub const fn for_escape(self) -> Self {
+        match self {
+            Self::INVALID_PARAMETER
+            | Self::NO_MEMORY
+            | Self::ILLEGAL_INSTRUCTION
+            | Self::PRIVILEGED_INSTRUCTION
+            | Self::GRAPHICS_DRIVER_MISMATCH => self,
+            other if other.is_success() => other,
+            _ => Self::ILLEGAL_INSTRUCTION,
+        }
     }
 
     pub const fn from_nv_status(status: NvStatus) -> Self {
@@ -302,6 +323,33 @@ mod tests {
         assert_eq!(offset_of!(RmFree, h_parent), 4);
         assert_eq!(offset_of!(RmFree, h_object), 8);
         assert_eq!(offset_of!(RmFree, status), 12);
+    }
+
+    #[test]
+    fn escape_boundary_preserves_only_supported_statuses() {
+        for status in [
+            NtStatus::SUCCESS,
+            NtStatus::PENDING,
+            NtStatus::INVALID_PARAMETER,
+            NtStatus::NO_MEMORY,
+            NtStatus::ILLEGAL_INSTRUCTION,
+            NtStatus::PRIVILEGED_INSTRUCTION,
+            NtStatus::GRAPHICS_DRIVER_MISMATCH,
+        ] {
+            assert_eq!(status.for_escape(), status);
+        }
+        for status in [
+            NtStatus::NOT_SUPPORTED,
+            NtStatus::UNSUCCESSFUL,
+            NtStatus::BUFFER_TOO_SMALL,
+            NtStatus(i32::MIN),
+        ] {
+            assert_eq!(status.for_escape().raw() as u32, 0xc000_001d);
+        }
+        assert_eq!(
+            NtStatus::from_nv_status(NvStatus::NOT_SUPPORTED).raw() as u32,
+            0xc000_00bb
+        );
     }
 
     #[test]
